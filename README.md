@@ -364,16 +364,16 @@ One-time setup, in this order:
    Provenance is enabled on the release workflow's command instead (`.github/workflows/release.yml`), never in `publishConfig`, because a `publishConfig.provenance: true` makes *every* publish — including a local one — fail with `Automatic provenance generation not supported for provider: null`.
 
 3. On npmjs.com → the package → **Settings → Trusted Publisher** → GitHub Actions: user `dandrok`, repository `ai-review`, workflow `release.yml`. Leave the environment empty unless you use one.
-4. Enable 2FA on the npm account.
+4. On GitHub → **Settings → Actions → General → Workflow permissions**: enable **Allow GitHub Actions to create and approve pull requests** so `release-please` can open release PRs without a PAT.
+5. Enable 2FA on the npm account.
 
-After that, every release is:
+After that, releases run automatically via `release-please` inside `.github/workflows/release.yml`:
 
-```bash
-npm version patch        # or minor / major — bumps package.json and creates the tag
-git push --follow-tags   # the tag triggers the workflow, which re-runs build + typecheck + tests
-```
+- Every conventional commit pushed to `main` opens or updates a release PR (`chore(main): release x.y.z`) that bumps `package.json`, updates `.release-please-manifest.json`, and writes `CHANGELOG.md`.
+- Merging that release PR tags `vx.y.z`, creates the GitHub Release, and runs `publish` in the same workflow run (re-running `build`, `typecheck`, `test`, `npm pack --dry-run`, `origin/main` ancestry, and OIDC `npm publish --provenance`).
+- Manual `v*` tag pushes (`npm version patch && git push --follow-tags`) and `workflow_dispatch` (with `dry_run: true` by default) also remain supported.
 
-The workflow refuses to publish when the tag and `package.json` disagree, so a mistyped version fails CI instead of shipping.
+The workflow refuses to publish when the tag and `package.json` disagree or when the tagged commit is not on `main`, so a mistyped version or unmerged branch fails CI instead of shipping.
 
 [↑ Contents](#contents)
 
