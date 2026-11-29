@@ -9,7 +9,7 @@ rediscover the reasoning.
 ## 1. `init` ignores `core.hooksPath`
 
 **Status:** bug, proven.
-**Evidence:** libretto sets `core.hooksPath = .githooks`. `ai-review init` wrote
+**Evidence:** libretto and signal-tui both set `core.hooksPath = .githooks`. `ai-review init` wrote
 `.git/hooks/pre-push`, which git never executes in that repo — the hook was silently
 dead until it was copied to `.githooks/pre-push` by hand.
 **Done:** `installHooks()` reads `git config --get core.hooksPath` first and writes
@@ -101,6 +101,9 @@ Antigravity can load directly, generated from `packs/` so there is one source of
 - Post the review from a job that does not execute the package (raises the bar for a
   compromised release; needs an artifact hand-off between jobs).
 - Pin the version in CI instead of `@latest` (one line, accepted risk for now).
+- Harden `templates/review.yml` with SHA-pinned actions, `ubuntu-24.04`,
+  `persist-credentials: false`, and a same-repo PR guard (fork PRs currently fail red
+  when `DEEPSEEK_API_KEY` is absent because `run.ts` throws on missing key).
 
 ## 11. Publish the Docker image to GHCR
 
@@ -118,3 +121,40 @@ so it is correct rather than merely present.
 no new secret — plus a `workflow_dispatch` trigger so the first push happens in CI and
 never needs a laptop login. Package visibility must then be flipped to public by hand, or
 an unauthenticated `docker run` fails for strangers.
+
+## 12. `detectGh()` sends the merge commit SHA instead of PR `head.sha`
+
+**Status:** done (`fix/pr-head-sha-and-context-budget`).
+**Evidence:** On `pull_request` events, GitHub sets `GITHUB_SHA` to the synthetic merge
+commit rather than the PR head commit. `detectGh()` previously only read `GITHUB_EVENT_PATH`
+when `!pr`, returning `sha: process.env.GITHUB_SHA` for inline review requests.
+**Done:** `detectGh()` always inspects `GITHUB_EVENT_PATH` and prefers
+`event?.pull_request?.head?.sha` over `process.env.GITHUB_SHA`. *(Remaining in `#10`:
+checkout `ref: ${{ github.event.pull_request.head.sha }}` in `templates/review.yml`.)*
+
+## 13. Smart context packing instead of blindly raising `budget_chars`
+
+**Status:** partial (`fix/pr-head-sha-and-context-budget` shipped phase 1; callee resolution open).
+**Evidence:** `buildContext()` on `signal-tui` (`feat/input-editing`, 24-file diff, 74k diff chars)
+hit `60014/60000` chars before packing all changed files or any `callers` (`budget exhausted`).
+**Shipped (phase 1):**
+- Skip `file.isNew` from `file` context blocks (already present in full in the diff).
+- Rank modified `src/**` files above test files when packing `file` blocks.
+- Fix `grepSymbols()` placing `--` before `-e` (which silently broke `callers` on every run),
+  include new files in `touchedSymbols()`, and reserve `callersReserve` (`>= MIN_USEFUL`) so
+  `callers` is not starved by modified files.
+**Remaining (phase 2):**
+- Resolve direct relative imported callees outside the diff (`./`, `../` imports like
+  `src/domain/display.ts` called by `src/domain/rows/input.ts`) into a dedicated reserved
+  budget block.
+
+## 14. Control-flow self-check for single-pass `deepseek-flash` reviews
+
+**Status:** partial (`fix/pr-head-sha-and-context-budget` tightened `DISCIPLINE`; benchmark open).
+**Evidence:** All 3 findings produced by `v0.2.2` on `signal-tui` were false positives
+caused by misreading control flow and loop invariants on files in context (`useRootState.ts`,
+`App.tsx`, `input.ts`).
+**Shipped:** `DISCIPLINE` in `src/prompt.ts` now requires tracing early `return`s, ref vs.
+closure reads, and index clamps before reporting.
+**Remaining:** Benchmark `deepseek-flash` against higher-reasoning DeepSeek models on the
+saved `signal-tui` diff as a regression fixture.
