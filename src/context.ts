@@ -48,7 +48,6 @@ export function touchedSymbols(diff: UnifiedDiff): string[] {
     /(?:^|\s)func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/,
   ];
   for (const file of diff.files) {
-    if (file.isNew) continue;
     for (const hunk of file.hunks) {
       // The text after the second @@ is the enclosing function/class.
       const enclosing = /@@.*@@\s*(.+)$/.exec(hunk.header);
@@ -65,9 +64,15 @@ export function touchedSymbols(diff: UnifiedDiff): string[] {
       }
     }
   }
-  const stop = new Set(['default', 'handler', 'render', 'constructor', 'returnv', 'then', 'catch']);
+  const stop = new Set([
+    'default', 'handler', 'render', 'constructor', 'return', 'returnv', 'then', 'catch',
+    'export', 'import', 'from', 'async', 'const', 'function', 'class', 'interface', 'type',
+  ]);
   return [...names].filter((n) => n.length >= 4 && !stop.has(n)).slice(0, 10);
 }
+
+const isTestFile = (path: string): boolean =>
+  /(^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[^/]+$/i.test(path);
 
 /**
  * Context under a character budget, ordered stable → volatile so the model's
@@ -81,7 +86,7 @@ export function buildContext(opts: {
 }): ContextResult {
   const { diff, budget } = opts;
   const changed = new Set(diff.files.map((f) => f.path));
-  const all = listFiles();
+  const all = listFiles(opts.root);
   const allSet = new Set(all);
   const candidates: Candidate[] = [];
   const log: string[] = [];
@@ -98,18 +103,25 @@ export function buildContext(opts: {
   const map = repoMap(opts.root, all);
   if (map) candidates.push({ kind: 'map', label: 'repo-map', text: map, maxChars: 4_000 });
 
-  const ordered = [...diff.files].sort((a, b) => b.hunks.length - a.hunks.length);
+  // Brand-new files are already present in full in the diff; prioritize source files over tests.
+  const ordered = [...diff.files]
+    .filter((f) => !f.isDeleted && !f.isNew && f.hunks.length > 0)
+    .sort((a, b) => Number(isTestFile(a.path)) - Number(isTestFile(b.path)) || b.hunks.length - a.hunks.length);
   for (const file of ordered) {
-    if (file.isDeleted || !file.hunks.length) continue;
     const text = readRepoFile(opts.root, file.path);
     if (!text) continue;
     candidates.push({ kind: 'file', label: file.path, text, maxChars: MAX_FILE_CHARS });
   }
 
   const symbols = touchedSymbols(diff);
+  let callersReserve = 0;
   if (symbols.length) {
-    const { text, hits } = grepSymbols(symbols, changed, 20);
-    if (hits) candidates.push({ kind: 'callers', label: `usages of ${symbols.join(', ')}`, text, maxChars: 6_000 });
+    const { text, hits } = grepSymbols(symbols, changed, 20, opts.root);
+    if (hits) {
+      const callerCandidate: Candidate = { kind: 'callers', label: `usages of ${symbols.join(', ')}`, text, maxChars: 6_000 };
+      candidates.push(callerCandidate);
+      callersReserve = Math.min(budget, Math.max(MIN_USEFUL, Math.min(text.length, callerCandidate.maxChars)));
+    }
   }
 
   const HEADING: Record<Candidate['kind'], string> = {
@@ -122,10 +134,15 @@ export function buildContext(opts: {
 
   const blocks: string[] = [];
   let used = 0;
+  const TRUNC_MARKER = '\n[… truncated]';
   for (const c of candidates) {
-    const room = Math.min(c.maxChars, budget - used);
+    const limit = c.kind === 'file' ? Math.max(0, budget - callersReserve) : budget;
+    const room = Math.min(c.maxChars, limit - used);
     if (room < MIN_USEFUL) { log.push(`${c.kind} ${c.label}: skipped (budget exhausted)`); continue; }
-    const clipped = c.text.length > room ? c.text.slice(0, room) + '\n[… truncated]' : c.text;
+    const clipped =
+      c.text.length > room
+        ? c.text.slice(0, Math.max(0, room - TRUNC_MARKER.length)) + TRUNC_MARKER
+        : c.text;
     blocks.push(`### ${HEADING[c.kind]} — ${c.label}\n${wrapUntrusted(c.label, clipped)}`);
     used += clipped.length;
     log.push(`${c.kind} ${c.label}: ${clipped.length} chars${clipped.length < c.text.length ? ' (truncated)' : ''}`);

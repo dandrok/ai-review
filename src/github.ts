@@ -18,16 +18,20 @@ export function detectGh(): GhContext | null {
     const m = /refs\/pull\/(\d+)\//.exec(ref);
     if (m) pr = Number(m[1]);
   }
-  if (!pr && process.env.GITHUB_EVENT_PATH) {
+  let headSha: string | undefined;
+  if (process.env.GITHUB_EVENT_PATH) {
     try {
       const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
-      pr = Number(event?.pull_request?.number ?? event?.issue?.number ?? 0);
+      if (!pr) pr = Number(event?.pull_request?.number ?? event?.issue?.number ?? 0);
+      if (typeof event?.pull_request?.head?.sha === 'string' && event.pull_request.head.sha) {
+        headSha = event.pull_request.head.sha;
+      }
     } catch {
       /* ignore */
     }
   }
   if (!pr) return null;
-  return { token, repo, pr, sha: process.env.GITHUB_SHA };
+  return { token, repo, pr, sha: headSha ?? process.env.GITHUB_SHA };
 }
 
 async function api(ctx: GhContext, path: string, body: unknown): Promise<Response> {
