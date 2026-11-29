@@ -4,9 +4,10 @@ import { join } from 'node:path';
 
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
-export function sh(args: string[], allowFail = false): string {
+export function sh(args: string[], allowFail = false, cwd?: string): string {
   try {
     return execFileSync('git', args, {
+      cwd,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -102,19 +103,25 @@ export function readRepoFile(root: string, path: string, maxBytes = 400_000): st
   return fromGit || null;
 }
 
-export function listFiles(): string[] {
-  const out = sh(['ls-files'], true);
+export function listFiles(cwd?: string): string[] {
+  const out = sh(['ls-files'], true, cwd);
   return out.split('\n').filter(Boolean);
 }
 
 /** Literal (fixed-string) search for symbol usages outside the changed files. */
-export function grepSymbols(names: string[], excludePaths: Set<string>, maxHits = 24): { text: string; hits: number } {
+export function grepSymbols(
+  names: string[],
+  excludePaths: Set<string>,
+  maxHits = 24,
+  cwd?: string,
+): { text: string; hits: number } {
   const needles = names.filter((n) => n.length >= 4).slice(0, 12);
   if (!needles.length) return { text: '', hits: 0 };
-  const args = ['grep', '-n', '-F', '--no-color', '--'];
+  const args = ['grep', '-n', '-F', '--no-color'];
   for (const n of needles) args.push('-e', n);
+  args.push('--');
   // Files come back as path:line:content
-  const out = sh(args, true);
+  const out = sh(args, true, cwd);
   if (!out) return { text: '', hits: 0 };
   const kept: string[] = [];
   let hits = 0;
