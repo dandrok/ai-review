@@ -104,6 +104,8 @@ Antigravity can load directly, generated from `packs/` so there is one source of
 - Harden `templates/review.yml` with SHA-pinned actions, `ubuntu-24.04`,
   `persist-credentials: false`, and a same-repo PR guard (fork PRs currently fail red
   when `DEEPSEEK_API_KEY` is absent because `run.ts` throws on missing key).
+- Pin `AI_REVIEW_BASE_URL` in `templates/review.yml` (and ignore `AI_REVIEW_BASE_URL` from
+  PR-controlled `.env`/`.env.local` in CI) so a PR cannot exfiltrate `DEEPSEEK_API_KEY`.
 
 ## 11. Publish the Docker image to GHCR
 
@@ -158,3 +160,47 @@ caused by misreading control flow and loop invariants on files in context (`useR
 closure reads, and index clamps before reporting.
 **Remaining:** Benchmark `deepseek-flash` against higher-reasoning DeepSeek models on the
 saved `signal-tui` diff as a regression fixture.
+
+## 15. Never silently disable thinking (`effort = 'none'`) on `finish_reason=length`
+
+**Status:** bug, proven — **highest priority** (`src/llm.ts`, `src/run.ts`, `src/config.ts`).
+**Evidence:** On `signal-tui` PR #86 (`24 file(s) changed`, `v0.2.4`, Actions run `46300277307`),
+Attempt 1 (`deepseek-flash`, `effort: high`, `max_output_tokens: 16_000`) exhausted its completion
+budget mid-reasoning (`reasoning=58319 chars, completion_tokens=16000, finish_reason=length`).
+`callModel()` then retried with `effort = 'none'` (`thinking: { type: 'disabled' }`), posting
+4 false positives in 7.9s. Because `findings.length > 0`, `run.ts` kept `incomplete = false` and
+hid the fallback entirely.
+**Done:**
+- Raise `max_output_tokens` for reasoning efforts (e.g. `16_000` -> `32_000`).
+- Fall back `high` -> `low` (keeping thinking enabled), **never** silently to `'none'`.
+- Carry degraded/fallback status in `CallResult` and `run.ts` whenever Attempt 1 hit
+  `finish_reason=length` even if a fallback returned findings.
+
+## 16. Cohesive module-bucket sharding for large PRs (not blind 1-file isolation)
+
+**Status:** open, design aligned (`src/run.ts`, `src/diff.ts`, `src/context.ts`).
+**Evidence:** Small 1–6 file PRs finish reasoning inside `16_000` tokens on Attempt 1; 24-file PRs
+overflow reasoning and dilute attention on `deepseek-flash`. Pure 1-file-per-call is counterproductive:
+reviewing `emoji.ts` without `text-input.ts` or `reduce-emoji.ts` without `emoji-completion.ts`
+worsens cross-file hallucinations and misses caller/callee bugs.
+**Done:**
+- Keep small diffs (`<= ~6` files and `<= ~20k` diff chars) as a single call.
+- Shard larger diffs into ~3–5 cohesive directory/layer buckets (isolating test files into their
+  own bucket), reusing the stable system prompt + packs prefix cache across buckets and merging
+  through `groundFindings` + `dedupFindings`.
+
+## 17. Bounded read-only repo tools (`read_file`, `grep`) + PR #86 benchmark
+
+**Status:** open, design aligned (`src/llm.ts`, `src/git.ts`, `src/run.ts`).
+**Evidence:** On `signal-tui` PR #86, `v0.2.4` produced 4/4 false positives (`emoji.ts` `Tab`/`Esc`,
+`emoji-strip.ts`, `reduce-emoji.ts`, `App.tsx`) while CodeRabbit caught 3 real defects — including
+an outside-diff bug in `PromptBar.tsx:100` (`HINTS.edit` active during completion) and a cross-file
+cursor edge case in `reduce-emoji.ts` ↔ `emoji-completion.ts`. Increasing `budget_chars` blindly
+would feed `deepseek-flash` more noise and still miss unguessed outside-diff files.
+**Done:**
+- Add a capped read-only tool loop (`read_file(path, start, end)`, `grep(pattern)`, ~4–5 rounds
+  per bucket, zero new dependencies) so `deepseek-flash` verifies imported callees and outside-diff
+  callers before emitting a finding.
+- Benchmark `deepseek-flash` (with `#15`–`#17`) vs `deepseek-v4-pro` on the saved `signal-tui`
+  PR #86 range (`104ac3b..d6b4a7c`) as the acceptance bar: 0 of the 4 old false positives and catch
+  CodeRabbit's real cross-file/outside-diff bugs before considering a default model upgrade.
