@@ -11,6 +11,7 @@ import {
   toReviewPayload,
   loadDotEnvFiles, globalKeyFiles,
   parseFlatYaml, loadConfig, ignored, callModel,
+  detectGh, buildContext, buildMessages, touchedSymbols,
 } from '../dist/lib.mjs';
 
 const DIFF = `diff --git a/src/export.ts b/src/export.ts
@@ -449,4 +450,85 @@ test('llm: truncated-then-empty review is incomplete and exits 2, never 0', asyn
   assert.match(out, /incomplete/i);
   assert.ok(!/no findings/.test(out), `must not read as clean:\n${out}`);
   assert.match(out, /finish_reason/);
+});
+
+test('github: detectGh prefers pull_request.head.sha over synthetic GITHUB_SHA', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-review-gh-'));
+  const eventPath = join(dir, 'event.json');
+  writeFileSync(eventPath, JSON.stringify({ pull_request: { number: 42, head: { sha: 'head123' } } }));
+
+  const prev = {
+    GITHUB_TOKEN: process.env.GITHUB_TOKEN,
+    GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY,
+    GITHUB_REF: process.env.GITHUB_REF,
+    GITHUB_SHA: process.env.GITHUB_SHA,
+    GITHUB_EVENT_PATH: process.env.GITHUB_EVENT_PATH,
+    PR_NUMBER: process.env.PR_NUMBER,
+  };
+  try {
+    process.env.GITHUB_TOKEN = 'tok';
+    process.env.GITHUB_REPOSITORY = 'dandrok/ai-review';
+    process.env.GITHUB_REF = 'refs/pull/42/merge';
+    process.env.GITHUB_SHA = 'merge999';
+    process.env.GITHUB_EVENT_PATH = eventPath;
+    delete process.env.PR_NUMBER;
+
+    const gh = detectGh();
+    assert.deepEqual(gh, { token: 'tok', repo: 'dandrok/ai-review', pr: 42, sha: 'head123' });
+
+    writeFileSync(eventPath, JSON.stringify({ pull_request: { number: 42 } }));
+    assert.equal(detectGh()?.sha, 'merge999');
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('context: skips new files, prioritizes src over tests, and reserves callers budget', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'ai-review-ctx-'));
+  const git = (args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git(['init', '-q']);
+  git(['config', 'user.email', 't@example.test']);
+  git(['config', 'user.name', 'test']);
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  mkdirSync(join(repo, 'tests'), { recursive: true });
+  writeFileSync(join(repo, 'src', 'app.ts'), `export function helperCall() {\n  return 1;\n}\n${'const pad = 0;\n'.repeat(120)}`);
+  writeFileSync(join(repo, 'src', 'caller.ts'), 'import { helperCall } from "./app";\nexport const x = helperCall();\n');
+  writeFileSync(join(repo, 'tests', 'app.test.ts'), `${'test("x", () => {});\n'.repeat(80)}`);
+  git(['add', '.']);
+  git(['commit', '-qm', 'init']);
+
+  writeFileSync(join(repo, 'src', 'fresh.ts'), 'export function freshHelper() { return 2; }\n');
+  writeFileSync(join(repo, 'src', 'app.ts'), `export function helperCall() {\n  return 2;\n}\n${'const pad = 0;\n'.repeat(120)}`);
+  writeFileSync(join(repo, 'tests', 'app.test.ts'), `// edited\n${'test("x", () => {});\n'.repeat(80)}`);
+  git(['add', 'src/fresh.ts']);
+
+  const raw = execFileSync('git', ['diff', 'HEAD', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'], {
+    cwd: repo,
+    encoding: 'utf8',
+  });
+  const diff = parseDiff(raw);
+  assert.ok(touchedSymbols(diff).includes('freshHelper'));
+
+  const ctx = buildContext({ root: repo, diff, prBody: '', budget: 2_600 });
+  const joined = ctx.blocks.join('\n');
+  assert.ok(!ctx.log.some((l) => l.startsWith('file src/fresh.ts:')), 'new files already live in the diff');
+  assert.ok(ctx.log.some((l) => l.startsWith('file src/app.ts:') && !l.includes('skipped')), 'modified source file must be kept');
+  assert.ok(joined.includes('Full current file (the diff above is only a slice of it) — src/app.ts'));
+  assert.ok(joined.includes('Usages outside the diff'), 'callers must not be starved by file blocks');
+  assert.ok(ctx.log.some((l) => l.startsWith('file tests/app.test.ts: skipped')), 'test file yields to src + callers');
+});
+
+test('prompt: includes control-flow and bounds verification discipline', () => {
+  const msgs = buildMessages({
+    agent: { id: 'security', prompt: 'Check security.' },
+    diff: '+1| const x = 1;',
+    context: [],
+    maxFindings: 8,
+    language: 'TypeScript',
+  });
+  assert.match(msgs[0].content, /early return/i);
+  assert.match(msgs[0].content, /index clamp/i);
 });
