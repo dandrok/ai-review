@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/dandrok/ai-review/compare/v0.2.4...v0.3.0) (2026-11-30)
+
+
+### Added
+
+* **review:** add repo tools, module sharding, thinking fallback, and opt-in verifier ([719aeb7](https://github.com/dandrok/ai-review/commit/719aeb7754aaeb6b4ba559fa8147480385b8b6c2))
+
 ## [0.2.4](https://github.com/dandrok/ai-review/compare/v0.2.3...v0.2.4) (2026-11-29)
 
 
