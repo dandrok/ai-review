@@ -29,6 +29,8 @@ Review options
   --effort <level>      none | low | high | max            (default: high)
   --packs <a,b>         packs to merge   (default: security,correctness)
   --model <name>        default: deepseek-flash
+  --verify-model <name> optional candidate verifier (default: off; auto = deepseek-v4-pro)
+  --verify-effort <lvl> none | low | high | max            (default: low)
   --max-findings <n>    default: 8
   --format <fmt>        terminal | json | markdown
   --post / --no-post    post as a GitHub PR review when in CI
@@ -63,6 +65,8 @@ export function parseArgs(argv: string[]): { cmd: string; opts: RunOptions; flag
       case '--effort': opts.effort = need(++i, a) as Effort; break;
       case '--packs': opts.packs = need(++i, a).split(',').map((s) => s.trim()); break;
       case '--model': opts.model = need(++i, a); break;
+      case '--verify-model': opts.verifyModel = need(++i, a); break;
+      case '--verify-effort': opts.verifyEffort = need(++i, a) as Effort; break;
       case '--max-findings': opts.maxFindings = Number(need(++i, a)); break;
       case '--format': opts.format = need(++i, a) as RunOptions['format']; break;
       case '--post': opts.post = true; break;

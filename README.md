@@ -105,12 +105,12 @@ JavaScript. See [Any language, any repo](#any-language-any-repo).
 | Step | What happens | Cost |
 |---|---|---|
 | 0 | `git diff` → parse hunks into an index of *new-side line numbers*. Secret patterns and committed credential files are caught here, on added lines only. | free, <1s |
-| 1 | Context bundle under a character budget — see below. Stable content first, diff last. | free |
-| 2 | **One** call to `deepseek-flash`, JSON output, all packs merged into one system prompt. | ~$0.002 |
-| 3 | Grounding: any finding whose file is not in the diff, or whose lines touch no hunk, is dropped and logged. | free |
-| 4 | Dedupe by file + category + overlapping lines, keep the highest severity, cap at `max_findings`. | free |
+| 1 | Shard large diffs (`> 6` files or `> 20k` diff chars) into cohesive module buckets (`tests` isolated) and pack context under `budget_chars`: rules, linked/changed specs, repo map, modified files, imported callees, and `±2`-line callers. | free |
+| 2 | Review each bucket with `deepseek-flash` + bounded read-only repo tools (`read_file`, `grep`, max 5 rounds), JSON output, all packs merged into one system prompt (`spec` added automatically when specs are present). | ~$0.001–$0.003 |
+| 3 | Grounding & dedupe: any finding whose file is not in the diff, or whose lines touch no hunk, is dropped; merge duplicates and cap at `max_findings`. | free |
+| 4 | Optional candidate verifier (`--verify-model auto` → `deepseek-v4-pro` at `verify_effort: low`, **only** when LLM candidates > 0; off by default): checks cited hunks + tools to drop extra noise. | $0 off / ~$0.003–$0.01 |
 | 5 | Gate: count findings at or above `fail_on`. **The model's own `verdict` field is never used.** | free |
-| 6 | Emit: one GitHub review with inline comments, terminal output, `--format json`/`markdown`, and `.ai-review/last.json`. | free |
+| 6 | Emit: one GitHub review with inline comments, terminal output, `--format json`/`markdown`, and `.ai-review/last.json` (only full runs write `.ai-review/last.json`; `--static-only` and `--dry-run` do not). | free |
 
 Why each of those exists:
 
@@ -125,15 +125,16 @@ Why each of those exists:
 
 ## Context strategy
 
-The question "how do we give it enough codebase context" is answered by *four cheap things and a budget*, not by indexing the repo.
+The question "how do we give it enough codebase context" is answered by *six prioritized blocks and a budget*, not by indexing the repo.
 
 | Priority | Block | Why it earns its tokens |
 |---|---|---|
 | 1 | `CLAUDE.md`, `AGENTS.md`, `CONTRIBUTING.md` | project rules beat generic advice |
-| 2 | Linked docs mentioned in the PR body (`docs/*.md`) | intent, and the only way "spec drift" findings can be real |
+| 2 | Linked docs in PR body (`docs/*.md` or GitHub `/blob/<ref>/...md`) + changed `docs/**/*.md` | intent, and auto-enables `packs/spec.md` |
 | 3 | Repo map: `path: exported symbols` | lets the model know what else exists without reading it |
-| 4 | Full current text of each changed file (≤14k chars each) | the diff is a slice; the surrounding function is where the bug is |
-| 5 | Literal-grep hits for the symbols the diff touches, outside the diff | catches caller/callee contract drift |
+| 4 | Full current text of modified files (≤14k chars each, `src` above `tests`) | the diff is a slice; surrounding functions are where bugs live |
+| 5 | Direct relative imported callees (≤8k chars each, up to 25% reserved) | exposes callee contracts and upstream guards |
+| 6 | Literal-grep hits (`±2` lines) for touched functions, types, and `export const`s | catches caller/callee and constant contract drift |
 
 Total is capped by `budget_chars` (default 60,000 chars ≈ 15k tokens). When the budget runs out, the lowest-priority block is truncated or skipped and the decision is logged in `.ai-review/last.json`.
 
@@ -198,8 +199,10 @@ ai-review install-hooks [--pre-commit] [--pre-push]
 | `--mock <file>` | replay a JSON review, no network (used by the test suite) |
 | `--fail-on` | `never` \| `critical` \| `warning` \| `any` (default `critical`) |
 | `--effort` | `none` \| `low` \| `high` \| `max` (default `high`; `low` for pre-push) |
-| `--model <name>` | model id (default `deepseek-flash`) |
-| `--packs` | `security,correctness,performance,spec` (default: the first three) |
+| `--model <name>` | primary model id (default `deepseek-flash`) |
+| `--verify-model <name>` | optional second-pass verifier when findings > 0 (default off; `auto` = `deepseek-v4-pro` for `deepseek-flash`) |
+| `--verify-effort <lvl>` | `none` \| `low` \| `high` \| `max` for `verify_model` (default `low`) |
+| `--packs` | `security,correctness,performance,spec` (default: first three; `spec` auto-added when specs exist) |
 | `--max-findings <n>` | cap after dedupe (default `8`, max `50`) |
 | `--format` | `terminal` \| `json` \| `markdown` |
 | `--quiet` / `-q` | suppress progress on stderr; findings still print |
@@ -213,7 +216,7 @@ review" there.
 
 Exit codes: `0` clean (or below `fail_on`), `1` blockers found, `2` tool error. A pre-push hook uses the exit code; CI can use it as the job result. An **incomplete** review — the model hit `max_output_tokens` and returned no findings — is a `2`, never `0`: it did not complete, so it must not pass as clean.
 
-Environment: `DEEPSEEK_API_KEY` (required), `AI_REVIEW_BASE_URL` (any OpenAI-compatible endpoint), `GITHUB_TOKEN` + `GITHUB_REPOSITORY` (auto-detected in Actions).
+Environment: `DEEPSEEK_API_KEY` (required), `AI_REVIEW_BASE_URL` (any OpenAI-compatible endpoint), `AI_REVIEW_MODEL`, `AI_REVIEW_VERIFY_MODEL`, `AI_REVIEW_VERIFY_EFFORT`, `AI_REVIEW_PACKS`, `GITHUB_TOKEN` + `GITHUB_REPOSITORY` (auto-detected in Actions).
 
 **The hooks `init` writes need the network today.** They call
 `npx -y @dandrok/ai-review`, which resolves the `latest` version rather than the one you
@@ -264,11 +267,13 @@ The key is never printed, logged, or written to `.ai-review/last.json`; the only
 
 ```yaml
 model: deepseek-flash
+verify_model: none    # optional verifier when findings > 0; auto = deepseek-v4-pro for deepseek-flash
+verify_effort: low    # none | low | high | max (used by verify_model)
 effort: high          # none | low | high | max
 fail_on: critical     # never | critical | warning | any
 max_findings: 8
 budget_chars: 60000
-max_output_tokens: 16000   # output budget; thinking tokens are spent from it too
+max_output_tokens: 32000   # output budget; thinking tokens are spent from it too
 packs: [security, correctness, performance]
 ignore: ["**/*.md", "**/*.lock", "**/dist/**"]
 language: ""          # free-text stack hint for the prompt; "" = let the model infer
@@ -294,7 +299,7 @@ What actually determines cost is the shape of one review, not the number of file
 
 - **one** prompt: the diff plus a context bundle capped by `budget_chars` (default 60k chars ≈ 15k tokens);
 - most of that prompt is a stable prefix — system prompt and repo map — which bills at the cached rate;
-- output is capped by `max_output_tokens` (default 16k) and in practice is a few hundred tokens of JSON.
+- output is capped by `max_output_tokens` (default 32k) and in practice is a few hundred tokens of JSON (plus tool-call turns when the model verifies outside-diff callers/callees).
 
 That is why prompt ordering is a cost decision and not an aesthetic one — see
 [Context strategy](#context-strategy). At current rates a review is comfortably under a cent,
@@ -384,7 +389,6 @@ The workflow refuses to publish when the tag and `package.json` disagree or when
 - `review --fix`: read `ai-review:v1` payloads from PR comments and hand them to a coding agent as a batch. The comment format already supports it.
 - Precision report: `ai-review stats` over `.ai-review/*.json` — how many findings were resolved vs dismissed.
 - Publish as a GitHub Action (marketplace listing) for repos that prefer `uses:` over `npx`.
-- Optional second pass that only re-reads CRITICAL findings with a bigger model, for repos where the gate blocks merges.
 
 [↑ Contents](#contents)
 

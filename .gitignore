@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .ai-review/last.json
+.bench-work/
 *.log
 
 # --- secrets: never commit these ---

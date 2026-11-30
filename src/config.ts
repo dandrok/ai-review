@@ -8,6 +8,10 @@ export type Effort = 'none' | 'low' | 'high' | 'max';
 
 export interface Config {
   model: string;
+  /** optional second-pass model to verify candidate findings (''/'none' = off; 'auto' = deepseek-v4-pro for deepseek-flash) */
+  verify_model: string;
+  /** thinking effort used by verify_model (low is fast and sufficient for candidate falsification) */
+  verify_effort: Effort;
   effort: Effort;
   fail_on: FailOn;
   max_findings: number;
@@ -24,11 +28,13 @@ export interface Config {
 
 export const DEFAULTS: Config = {
   model: 'deepseek-flash',
+  verify_model: '',
+  verify_effort: 'low',
   effort: 'high',
   fail_on: 'critical',
   max_findings: 8,
   budget_chars: 60_000,
-  max_output_tokens: 16_000,
+  max_output_tokens: 32_000,
   packs: ['security', 'correctness', 'performance'],
   ignore: ['**/*.md', '**/*.lock', '**/package-lock.json', '**/dist/**', '**/node_modules/**'],
   language: '',
@@ -140,6 +146,8 @@ export function loadConfig(root: string, overrides: Partial<Config> = {}): { con
   const cfg: Config = { ...DEFAULTS };
   const num = (v: unknown) => (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
   if (typeof parsed.model === 'string') cfg.model = parsed.model;
+  if (typeof parsed.verify_model === 'string') cfg.verify_model = parsed.verify_model;
+  if (typeof parsed.verify_effort === 'string') cfg.verify_effort = parsed.verify_effort as Effort;
   if (typeof parsed.effort === 'string') cfg.effort = parsed.effort as Effort;
   if (typeof parsed.fail_on === 'string') cfg.fail_on = parsed.fail_on as FailOn;
   if (typeof parsed.language === 'string') cfg.language = parsed.language;
@@ -155,6 +163,8 @@ export function loadConfig(root: string, overrides: Partial<Config> = {}): { con
 
   // env / flags win over the file
   if (process.env.AI_REVIEW_MODEL) cfg.model = process.env.AI_REVIEW_MODEL;
+  if (process.env.AI_REVIEW_VERIFY_MODEL) cfg.verify_model = process.env.AI_REVIEW_VERIFY_MODEL;
+  if (process.env.AI_REVIEW_VERIFY_EFFORT) cfg.verify_effort = process.env.AI_REVIEW_VERIFY_EFFORT as Effort;
   if (process.env.AI_REVIEW_PACKS) cfg.packs = process.env.AI_REVIEW_PACKS.split(',').map((s) => s.trim());
   for (const [k, v] of Object.entries(overrides)) {
     if (v !== undefined) (cfg as any)[k] = v;

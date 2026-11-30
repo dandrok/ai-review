@@ -1,5 +1,5 @@
 import type { Finding } from './schema.ts';
-import type { FailOn } from './config.ts';
+import type { Effort, FailOn } from './config.ts';
 import type { UnifiedDiff } from './diff.ts';
 import { anchorLine } from './grounding.ts';
 
@@ -117,9 +117,12 @@ export interface ReviewPayload {
   comments: { path: string; line: number; body: string }[];
 }
 
-/** Why a review could not be completed. Present only when the model produced no findings. */
+/** Why a review hit output limits or had to downgrade effort. */
 export interface IncompleteInfo {
   truncated: boolean;
+  degraded?: boolean;
+  requestedEffort?: Effort;
+  effortUsed?: Effort;
   firstFinishReason: string;
   reasoningChars: number;
   maxOutputTokens: number;
@@ -142,7 +145,11 @@ export function toReviewPayload(opts: {
 }): ReviewPayload {
   const blockers = countBlockers(opts.findings, opts.failOn);
   const event: ReviewPayload['event'] = opts.gate && blockers > 0 ? 'REQUEST_CHANGES' : 'COMMENT';
-  const incomplete = opts.incomplete?.truncated ? opts.incomplete : null;
+  const incomplete = opts.incomplete?.truncated || opts.incomplete?.degraded ? opts.incomplete : null;
+  const fallbackNote =
+    incomplete?.requestedEffort && incomplete?.effortUsed && incomplete.requestedEffort !== incomplete.effortUsed
+      ? `${incomplete.requestedEffort} → ${incomplete.effortUsed}`
+      : null;
 
   const comments = opts.findings.flatMap((f) => {
     const line = anchorLine(f, opts.diff);
@@ -156,21 +163,30 @@ export function toReviewPayload(opts: {
       : '## 🤖 AI review — no findings';
   } else {
     const gateNote = opts.gate && blockers ? ' · changes requested' : '';
-    const incompleteNoteTag = incomplete ? ' · ⚠️ incomplete' : '';
+    const incompleteNoteTag = incomplete
+      ? fallbackNote
+        ? ` · ⚠️ degraded (${fallbackNote})`
+        : ' · ⚠️ incomplete'
+      : '';
     header = `## 🤖 AI review — ${blockers} blocker(s), ${opts.findings.length} finding(s)${gateNote}${incompleteNoteTag}`;
   }
 
   const incompleteNote = incomplete
     ? [
-        '### ⚠️ This review did not finish',
+        opts.findings.length > 0 && fallbackNote
+          ? '### ⚠️ This review ran at degraded reasoning effort'
+          : '### ⚠️ This review did not finish',
         '',
-        'The model spent its output budget on reasoning and returned no review, so an empty result here does **not** mean the diff is clean.',
+        opts.findings.length > 0 && fallbackNote
+          ? `Attempt 1 (\`${incomplete.requestedEffort}\`) spent its output budget on reasoning and hit \`finish_reason=${incomplete.firstFinishReason}\`; the review was completed after falling back to \`effort=${incomplete.effortUsed}\` (thinking still enabled).`
+          : 'The model spent its output budget on reasoning and returned no review, so an empty result here does **not** mean the diff is clean.',
         '',
         `- \`finish_reason\`: \`${incomplete.firstFinishReason}\``,
+        ...(fallbackNote ? [`- effort fallback: \`${fallbackNote}\``] : []),
         `- reasoning emitted: ${incomplete.reasoningChars} chars`,
         `- output budget (\`max_output_tokens\`): ${incomplete.maxOutputTokens}`,
         '',
-        'Raise `max_output_tokens`, lower `effort`, or review a smaller diff to get a real review.',
+        'Raise `max_output_tokens`, lower `effort`, or review a smaller diff to get a full-effort review.',
       ].join('\n')
     : null;
 
@@ -197,8 +213,13 @@ export function toReviewPayload(opts: {
         ].join('\n')
       : incompleteNote ?? '_Nothing worth flagging on this diff._';
 
+  const footerStatus = incomplete
+    ? opts.findings.length > 0 && fallbackNote
+      ? ` · degraded (${fallbackNote})`
+      : ' · incomplete'
+    : '';
   const footer = [
-    `_${opts.model} · ${opts.findings.length} kept, ${opts.droppedCount} dropped as ungrounded · ${opts.contextChars} ctx + ${opts.diffChars} diff chars · $${opts.costUsd.toFixed(4)}${incomplete ? ' · incomplete' : ''}_`,
+    `_${opts.model} · ${opts.findings.length} kept, ${opts.droppedCount} dropped as ungrounded · ${opts.contextChars} ctx + ${opts.diffChars} diff chars · $${opts.costUsd.toFixed(4)}${footerStatus}_`,
     '_Findings are grounded to diff lines; the verdict is computed from severities in code, not by the model. A human merges._',
   ].join('\n\n');
 

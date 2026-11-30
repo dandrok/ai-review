@@ -20,6 +20,7 @@
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/run.mjs",
+    "bench": "node bench/run.mjs",
     "review": "node dist/ai-review.mjs review"
   },
   "devDependencies": {

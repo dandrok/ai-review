@@ -12,6 +12,7 @@ import {
   loadDotEnvFiles, globalKeyFiles,
   parseFlatYaml, loadConfig, ignored, callModel,
   detectGh, buildContext, buildMessages, touchedSymbols,
+  shardDiff, readRepoLines, grepRepoPattern, verifyCandidates,
 } from '../dist/lib.mjs';
 
 const DIFF = `diff --git a/src/export.ts b/src/export.ts
@@ -376,11 +377,13 @@ test('output: a truncated review renders incomplete, never "no findings"', () =>
   assert.match(trunc.body, /16000/);
 });
 
-test('llm: truncation metadata is carried out of callModel', async () => {
+test('llm: truncation steps down high -> low (never none) and carries metadata', async () => {
   const realFetch = globalThis.fetch;
+  const seen = [];
   let n = 0;
-  globalThis.fetch = async () => {
+  globalThis.fetch = async (_url, init) => {
     n++;
+    seen.push(JSON.parse(init.body));
     const payload =
       n === 1
         ? { choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'x'.repeat(42) } }], usage: { prompt_tokens: 1, completion_tokens: 16000 } }
@@ -392,10 +395,17 @@ test('llm: truncation metadata is carried out of callModel', async () => {
       apiKey: 'k', model: 'deepseek-flash', baseUrl: 'http://127.0.0.1:9', effort: 'high', maxTokens: 16000,
     });
     assert.equal(r.truncated, true);
+    assert.equal(r.degraded, true);
+    assert.equal(r.requestedEffort, 'high');
+    assert.equal(r.effortUsed, 'low');
     assert.equal(r.firstFinishReason, 'length');
     assert.equal(r.reasoningChars, 42);
     assert.equal(r.maxOutputTokens, 16000);
     assert.equal(r.attempts, 2);
+    assert.equal(seen[0].thinking?.type, 'enabled');
+    assert.equal(seen[0].reasoning_effort, 'high');
+    assert.equal(seen[1].thinking?.type, 'enabled');
+    assert.equal(seen[1].reasoning_effort, 'low');
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -403,13 +413,15 @@ test('llm: truncation metadata is carried out of callModel', async () => {
 
 test('llm: truncated-then-empty review is incomplete and exits 2, never 0', async () => {
   const { createServer } = await import('node:http');
+  const efforts = [];
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
-      const thinking = JSON.parse(body || '{}').thinking?.type;
+      const parsed = JSON.parse(body || '{}');
+      efforts.push({ thinking: parsed.thinking?.type, effort: parsed.reasoning_effort });
       const payload =
-        thinking === 'enabled'
+        parsed.reasoning_effort === 'high'
           ? { choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'r'.repeat(500) } }], usage: { prompt_tokens: 10, completion_tokens: 16000 } }
           : { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ summary: 's', verdict: 'approve', findings: [] }) } }], usage: { prompt_tokens: 10, completion_tokens: 20 } };
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -446,10 +458,44 @@ test('llm: truncated-then-empty review is incomplete and exits 2, never 0', asyn
   const status = await new Promise((resolve) => child.on('close', resolve));
   server.close();
 
+  assert.deepEqual(efforts, [
+    { thinking: 'enabled', effort: 'high' },
+    { thinking: 'enabled', effort: 'low' },
+  ]);
   assert.equal(status, 2, `an incomplete review must exit 2; got ${status}: ${err}`);
   assert.match(out, /incomplete/i);
   assert.ok(!/no findings/.test(out), `must not read as clean:\n${out}`);
   assert.match(out, /finish_reason/);
+});
+
+test('output: degraded fallback with findings surfaces effort downgrade', () => {
+  const diff = parseDiff(DIFF);
+  const payload = toReviewPayload({
+    findings: [
+      { file: 'src/export.ts', start_line: 12, end_line: 12, severity: 'WARNING', category: 'correctness', title: 'Issue', rationale: 'Why', suggestion: '' },
+    ],
+    droppedCount: 0,
+    diff,
+    agent: 'correctness',
+    failOn: 'critical',
+    summary: 's',
+    model: 'deepseek-flash',
+    costUsd: 0,
+    gate: true,
+    contextChars: 0,
+    diffChars: 0,
+    incomplete: {
+      truncated: true,
+      degraded: true,
+      requestedEffort: 'high',
+      effortUsed: 'low',
+      firstFinishReason: 'length',
+      reasoningChars: 31000,
+      maxOutputTokens: 32000,
+    },
+  });
+  assert.match(payload.body, /degraded \(high → low\)/);
+  assert.match(payload.body, /effort fallback: `high → low`/);
 });
 
 test('github: detectGh prefers pull_request.head.sha over synthetic GITHUB_SHA', () => {
@@ -531,4 +577,352 @@ test('prompt: includes control-flow and bounds verification discipline', () => {
   });
   assert.match(msgs[0].content, /early return/i);
   assert.match(msgs[0].content, /index clamp/i);
+});
+
+test('context: resolves imported callees, exported constants, and caller context lines', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'ai-review-callees-'));
+  const git = (args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git(['init', '-q']);
+  git(['config', 'user.email', 't@example.test']);
+  git(['config', 'user.name', 'test']);
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  writeFileSync(join(repo, 'src', 'db.ts'), 'export interface Db { update(t: string): void; }\nexport const SQL = "WHERE tenant_id = $1";\n');
+  writeFileSync(join(repo, 'src', 'config.ts'), 'export const STEPS = [100, 500, 2000] as const;\n');
+  writeFileSync(
+    join(repo, 'src', 'worker.ts'),
+    'import { STEPS } from "./config.ts";\nexport function waitMs() {\n  const x = STEPS[2];\n  return x;\n}\n',
+  );
+  git(['add', '.']);
+  git(['commit', '-qm', 'init']);
+
+  writeFileSync(join(repo, 'src', 'config.ts'), 'export const STEPS = [150, 750] as const;\n');
+  writeFileSync(
+    join(repo, 'src', 'handler.ts'),
+    'import type { Db } from "./db.ts";\nexport function run(db: Db) { db.update("t1"); }\n',
+  );
+  git(['add', 'src/handler.ts']);
+
+  const raw = execFileSync('git', ['diff', 'HEAD', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'], {
+    cwd: repo,
+    encoding: 'utf8',
+  });
+  const diff = parseDiff(raw);
+  assert.ok(touchedSymbols(diff).includes('STEPS'), 'exported const must be tracked in touchedSymbols');
+
+  const ctx = buildContext({ root: repo, diff, prBody: '', budget: 10_000 });
+  const joined = ctx.blocks.join('\n');
+  assert.ok(joined.includes('Imported callee outside the diff — src/db.ts'), 'type-imported callee should be resolved');
+  assert.ok(joined.includes('WHERE tenant_id = $1'), 'callee implementation should be included');
+  assert.ok(joined.includes('const x = STEPS[2];'), 'caller match must appear');
+  assert.ok(joined.includes('return x;'), 'caller surrounding lines (-C 2) must appear');
+});
+
+test('llm: bounded read-only tool loop executes calls, accumulates usage, and caps rounds', async () => {
+  const realFetch = globalThis.fetch;
+  const requests = [];
+  let n = 0;
+  globalThis.fetch = async (_url, init) => {
+    n++;
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    const payload =
+      n === 1
+        ? {
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  content: '',
+                  reasoning_content: 'checking caller',
+                  tool_calls: [
+                    { id: 'tc_1', type: 'function', function: { name: 'grep', arguments: JSON.stringify({ pattern: 'resolveTag' }) } },
+                    { id: 'tc_2', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: 'src/a.ts', start_line: 1, end_line: 10 }) } },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 100, completion_tokens: 40, prompt_cache_hit_tokens: 0 },
+          }
+        : {
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({ summary: 'verified', verdict: 'approve', findings: [] }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 200, completion_tokens: 30, prompt_cache_hit_tokens: 100 },
+          };
+    return { ok: true, json: async () => payload };
+  };
+  try {
+    const r = await callModel([{ role: 'user', content: 'review' }], {
+      apiKey: 'k',
+      model: 'deepseek-flash',
+      baseUrl: 'http://127.0.0.1:9',
+      effort: 'high',
+      maxTokens: 32000,
+      maxToolRounds: 1,
+      tools: {
+        readFile: (p) => `read:${p}`,
+        grep: (pat) => `grep:${pat}`,
+      },
+    });
+    assert.equal(r.toolRounds, 1);
+    assert.equal(r.toolCalls, 2);
+    assert.equal(r.usage.prompt_tokens, 300);
+    assert.equal(r.usage.completion_tokens, 70);
+    assert.equal(r.usage.cache_hit_tokens, 100);
+    assert.ok(Array.isArray(requests[0].tools), 'round 1 must expose tools');
+    assert.equal(requests[1].tools, undefined, 'final round after cap must omit tools');
+    const secondMsgs = requests[1].messages;
+    assert.equal(secondMsgs.some((m) => m.role === 'assistant' && m.reasoning_content === 'checking caller'), true);
+    assert.equal(secondMsgs.some((m) => m.role === 'tool' && m.content === 'grep:resolveTag'), true);
+    assert.equal(secondMsgs.some((m) => m.role === 'tool' && m.content === 'read:src/a.ts'), true);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('git: readRepoLines and grepRepoPattern reject traversal and stay bounded', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'ai-review-tools-'));
+  const git = (args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git(['init', '-q']);
+  git(['config', 'user.email', 't@example.test']);
+  git(['config', 'user.name', 'test']);
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  writeFileSync(join(repo, 'src', 'a.ts'), 'export const targetSymbol = 42;\nconst b = targetSymbol + 1;\n');
+  git(['add', '.']);
+  git(['commit', '-qm', 'init']);
+
+  assert.match(readRepoLines(repo, '../etc/passwd'), /^error: invalid path/);
+  assert.match(readRepoLines(repo, '.git/HEAD'), /^error: invalid path/);
+  const lines = readRepoLines(repo, 'src/a.ts', 1, 2);
+  assert.match(lines, /1\| export const targetSymbol = 42;/);
+  const g = grepRepoPattern(repo, 'targetSymbol');
+  assert.match(g, /src\/a\.ts:1-\d+:/);
+  assert.match(g, />\s+2\| const b = targetSymbol \+ 1;/);
+  assert.match(grepRepoPattern(repo, 'x'), /^error: pattern/);
+});
+
+test('diff: shardDiff keeps small diffs single-call and isolates tests on large PRs', () => {
+  const mkFile = (path, lines = 3) => ({
+    path,
+    isNew: false,
+    isDeleted: false,
+    hunks: [{ header: '@@ -1,1 +1,1 @@', lines: Array.from({ length: lines }, (_, i) => ({ kind: '+', text: `const v${i} = ${i};`, newLine: i + 1 })), newLineNumbers: [1] }],
+  });
+  const small = { files: [mkFile('src/a.ts'), mkFile('src/b.ts')], raw: '' };
+  assert.equal(shardDiff(small).length, 1);
+
+  const large = {
+    files: [
+      mkFile('src/routes/a.ts'),
+      mkFile('src/routes/b.ts'),
+      mkFile('src/services/a.ts'),
+      mkFile('src/domain/a.ts'),
+      mkFile('src/utils/a.ts'),
+      mkFile('src/jobs/a.ts'),
+      mkFile('tests/a.test.ts'),
+      mkFile('tests/b.test.ts'),
+    ],
+    raw: '',
+  };
+  const buckets = shardDiff(large, 5);
+  assert.ok(buckets.length >= 2 && buckets.length <= 5, `expected <=5 buckets, got ${buckets.length}`);
+  const testBucket = buckets.find((b) => b.label === 'tests');
+  assert.ok(testBucket, 'tests must be isolated into their own bucket');
+  assert.equal(testBucket.diff.files.length, 2);
+  assert.ok(buckets.filter((b) => b.label !== 'tests').every((b) => b.diff.files.every((f) => !f.path.startsWith('tests/'))));
+});
+
+test('context & prompt: parses GitHub blob spec links, changed docs, and enforces Project rules', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'ai-review-specs-'));
+  const git = (args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git(['init', '-q']);
+  git(['config', 'user.email', 't@example.test']);
+  git(['config', 'user.name', 'test']);
+  mkdirSync(join(repo, 'docs'), { recursive: true });
+  writeFileSync(join(repo, 'docs', 'auth-spec.md'), '# Spec\nAC-1.1 Must validate tenantId.\n');
+  writeFileSync(join(repo, 'docs', 'changed.md'), '# Changed Doc\nDo not return stack traces.\n');
+  writeFileSync(join(repo, 'CLAUDE.md'), '# Rules\nDo Not use raw SQL.\n');
+  git(['add', '.']);
+  git(['commit', '-qm', 'init']);
+
+  writeFileSync(join(repo, 'docs', 'changed.md'), '# Changed Doc\nUpdated rule: require auth.\n');
+  const raw = execFileSync('git', ['diff', 'HEAD', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'], {
+    cwd: repo,
+    encoding: 'utf8',
+  });
+  const ctx = buildContext({
+    root: repo,
+    diff: parseDiff(raw),
+    prBody: 'Implements https://github.com/dandrok/demo/blob/main/docs/auth-spec.md and ignores https://evil.example/docs/auth-spec.md',
+    budget: 20_000,
+  });
+  assert.equal(ctx.hasSpecs, true);
+  const joined = ctx.blocks.join('\n');
+  assert.ok(joined.includes('Specification / linked doc — docs/auth-spec.md'));
+  assert.ok(joined.includes('Specification / linked doc — docs/changed.md'));
+  assert.ok(joined.includes('Project rules — CLAUDE.md'));
+
+  const msgs = buildMessages({
+    agent: { id: 'review', prompt: 'Check correctness.' },
+    diff: '+1| const x = 1;',
+    context: ctx.blocks,
+    maxFindings: 8,
+    language: 'TypeScript',
+  });
+  assert.match(msgs[0].content, /Project rules/i);
+  assert.match(msgs[0].content, /intentional contracts/i);
+});
+
+test('verify: verifyCandidates sends only cited files and drops rejected findings', async () => {
+  const realFetch = globalThis.fetch;
+  let capturedBody = null;
+  globalThis.fetch = async (_url, init) => {
+    capturedBody = JSON.parse(init.body);
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                summary: '1 confirmed defect; false positive dropped.',
+                verdict: 'comment',
+                findings: [
+                  {
+                    file: 'src/export.ts',
+                    start_line: 12,
+                    end_line: 12,
+                    severity: 'WARNING',
+                    category: 'correctness',
+                    title: 'Real bug',
+                    rationale: 'Verified real.',
+                    suggestion: 'Fix it.',
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+        usage: { prompt_tokens: 150, completion_tokens: 40 },
+      }),
+    };
+  };
+  try {
+    const diff = parseDiff(DIFF);
+    const res = await verifyCandidates({
+      candidates: [
+        { file: 'src/export.ts', start_line: 12, end_line: 12, severity: 'WARNING', category: 'correctness', title: 'Real bug', rationale: 'r', suggestion: '' },
+        { file: 'src/export.ts', start_line: 11, end_line: 11, severity: 'SUGGESTION', category: 'maintainability', title: 'Nit', rationale: 'r', suggestion: '' },
+      ],
+      diff,
+      apiKey: 'k',
+      model: 'deepseek-v4-pro',
+      baseUrl: 'http://127.0.0.1:9',
+      effort: 'high',
+      maxTokens: 32000,
+    });
+    assert.equal(res.review.findings.length, 1);
+    assert.equal(res.review.findings[0].title, 'Real bug');
+    const userMsg = capturedBody.messages[1].content;
+    assert.ok(userMsg.includes('src/export.ts'), 'cited file hunk must be sent');
+    assert.ok(!userMsg.includes('src/legacy.ts'), 'uncited diff files must not be sent');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('config & cli: verify_model defaults off, auto triggers verifier on deepseek-flash, none disables it', async () => {
+  const { createServer } = await import('node:http');
+  const seenModels = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}');
+      seenModels.push({ model: parsed.model, effort: parsed.reasoning_effort });
+      const isVerify = parsed.model === 'deepseek-v4-pro';
+      const payload = isVerify
+        ? { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ summary: 'Clean after verify', verdict: 'approve', findings: [] }) } }], usage: { prompt_tokens: 10, completion_tokens: 10 } }
+        : {
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Candidate',
+                    verdict: 'comment',
+                    findings: [{ file: 'db.ts', start_line: 1, end_line: 1, severity: 'WARNING', category: 'correctness', title: 'FP', rationale: 'r', suggestion: '' }],
+                  }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 10 },
+          };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const repo = mkdtempSync(join(tmpdir(), 'ai-review-verify-'));
+  const git = (args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git(['init', '-q']);
+  git(['config', 'user.email', 't@example.test']);
+  git(['config', 'user.name', 'test']);
+  writeFileSync(join(repo, 'db.ts'), 'const q = 1;\n');
+  git(['add', '.']);
+  git(['commit', '-qm', 'init']);
+  writeFileSync(join(repo, 'db.ts'), 'const q = 2;\n');
+
+  const cli = fileURLToPath(new URL('../dist/ai-review.mjs', import.meta.url));
+  const runCli = (extraArgs) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [cli, 'review', '--worktree', '--format', 'json', '--no-post', '--quiet', ...extraArgs], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          DEEPSEEK_API_KEY: 'dummy',
+          AI_REVIEW_BASE_URL: `http://127.0.0.1:${port}`,
+          AI_REVIEW_POST: 'false',
+        },
+      });
+      let out = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.on('close', (code) => resolve({ code, json: JSON.parse(out) }));
+    });
+
+  try {
+    const defaultRes = await runCli([]);
+    assert.equal(defaultRes.code, 0);
+    assert.equal(defaultRes.json.findings.length, 1);
+    assert.equal(defaultRes.json.verify_model, null);
+    assert.deepEqual(seenModels, [{ model: 'deepseek-flash', effort: 'high' }]);
+
+    seenModels.length = 0;
+    const autoRes = await runCli(['--verify-model', 'auto']);
+    assert.equal(autoRes.code, 0);
+    assert.equal(autoRes.json.findings.length, 0);
+    assert.equal(autoRes.json.verify_model, 'deepseek-v4-pro');
+    assert.equal(autoRes.json.verified_dropped, 1);
+    assert.deepEqual(seenModels, [
+      { model: 'deepseek-flash', effort: 'high' },
+      { model: 'deepseek-v4-pro', effort: 'low' },
+    ]);
+
+    seenModels.length = 0;
+    const offRes = await runCli(['--verify-model', 'none']);
+    assert.equal(offRes.code, 0);
+    assert.equal(offRes.json.findings.length, 1);
+    assert.equal(offRes.json.verify_model, null);
+    assert.deepEqual(seenModels, [{ model: 'deepseek-flash', effort: 'high' }]);
+  } finally {
+    server.close();
+  }
 });

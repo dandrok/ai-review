@@ -1,13 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseDiff, numberedDiff } from './diff.ts';
-import { diffFor, defaultBase, repoRoot, type DiffMode } from './git.ts';
+import { parseDiff, numberedDiff, shardDiff } from './diff.ts';
+import { diffFor, defaultBase, repoRoot, readRepoLines, grepRepoPattern, type DiffMode } from './git.ts';
 import { loadConfig, ignored, type Config, type FailOn, type Effort } from './config.ts';
 import { staticFindings } from './static.ts';
 import { buildContext } from './context.ts';
 import { buildMessages } from './prompt.ts';
-import { callModel } from './llm.ts';
+import { callModel, type CallResult, type RepoTools, type Usage } from './llm.ts';
+import { verifyCandidates } from './verify.ts';
 import { groundFindings } from './grounding.ts';
 import { dedupFindings, assignIds } from './dedup.ts';
 import { countBlockers, renderTerminal, toReviewPayload } from './gate.ts';
@@ -30,6 +31,8 @@ export interface RunOptions {
   failOn?: FailOn;
   effort?: Effort;
   model?: string;
+  verifyModel?: string;
+  verifyEffort?: Effort;
   maxFindings?: number;
   packs?: string[];
 }
@@ -56,6 +59,29 @@ function prFromEvent(): { title?: string; body?: string } {
   }
 }
 
+async function runPool<T>(tasks: (() => Promise<T>)[], concurrency: number): Promise<T[]> {
+  const results = new Array<T>(tasks.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < tasks.length) {
+      const i = cursor++;
+      results[i] = await tasks[i]();
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker()));
+  return results;
+}
+
+function combineSummaries(bucketRuns: { label: string; result: CallResult }[]): string {
+  if (bucketRuns.length === 1) return bucketRuns[0].result.review.summary;
+  const withFindings = bucketRuns.filter((b) => b.result.review.findings.length > 0);
+  const chosen = withFindings.length ? withFindings : bucketRuns;
+  return chosen
+    .slice(0, 4)
+    .map((b) => `[${b.label}] ${b.result.review.summary}`)
+    .join('\n\n');
+}
+
 export async function runReview(opts: RunOptions): Promise<{ exitCode: number }> {
   const say = (s: string) => { if (!opts.quiet) process.stderr.write(s + '\n'); };
   const root = repoRoot();
@@ -64,6 +90,8 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     fail_on: opts.failOn,
     effort: opts.effort,
     model: opts.model,
+    verify_model: opts.verifyModel,
+    verify_effort: opts.verifyEffort,
     max_findings: opts.maxFindings,
     packs: opts.packs,
   } as Partial<Config>);
@@ -98,19 +126,36 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     return { exitCode: countBlockers(staticHits, fileCfg.fail_on) > 0 ? 1 : 0 };
   }
 
-  // Step 1 — context bundle.
+  // Step 1 — shard large diffs into cohesive module buckets and pack per-bucket context.
   const event = prFromEvent();
   const prTitle = opts.prTitle ?? event.title ?? '';
   const prBody = opts.prBody ?? event.body ?? '';
-  const ctx = buildContext({ root, diff, prBody, budget: fileCfg.budget_chars });
-  const numbered = numberedDiff(diff);
   const packs = loadPacks(root, fileCfg.packs);
   if (!packs.length) throw new Error(`no packs found for: ${fileCfg.packs.join(', ')}`);
+  const buckets = opts.mock ? [{ label: 'mock', diff }] : shardDiff(diff);
+  const prepared = buckets.map((b) => ({
+    label: b.label,
+    diff: b.diff,
+    numbered: numberedDiff(b.diff),
+    ctx: buildContext({ root, diff: b.diff, prBody, budget: fileCfg.budget_chars }),
+  }));
+  const hasAnySpecs = prepared.some((p) => p.ctx.hasSpecs);
+  const effectivePackIds = hasAnySpecs && !fileCfg.packs.includes('spec') ? [...fileCfg.packs, 'spec'] : fileCfg.packs;
+  const effectivePacks = loadPacks(root, effectivePackIds);
+  const totalNumberedDiffChars = numberedDiff(diff).length;
+  const totalContextChars = prepared.reduce((s, p) => s + p.ctx.chars, 0);
+  const combinedContextLog =
+    prepared.length === 1
+      ? prepared[0].ctx.log
+      : prepared.flatMap((p) => p.ctx.log.map((l) => `[${p.label}] ${l}`));
 
   if (opts.dryRun) {
-    say('— context plan —');
-    for (const l of ctx.log) say('  ' + l);
-    say(`  diff: ${numbered.length} chars · context: ${ctx.chars}/${fileCfg.budget_chars} chars · packs: ${packs.map((p) => p.id).join(', ')}`);
+    say(`— context plan (${prepared.length} bucket(s)) —`);
+    for (const p of prepared) {
+      if (prepared.length > 1) say(`  [bucket ${p.label}] ${p.diff.files.length} file(s), ${p.numbered.length} diff chars, ${p.ctx.chars}/${fileCfg.budget_chars} ctx chars`);
+      for (const l of p.ctx.log) say('  ' + l);
+    }
+    say(`  diff: ${totalNumberedDiffChars} chars · context: ${totalContextChars} chars · packs: ${effectivePacks.map((p) => p.id).join(', ')}`);
     return { exitCode: 0 };
   }
 
@@ -118,60 +163,157 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
   const apiKey = process.env.DEEPSEEK_API_KEY || process.env.AI_REVIEW_API_KEY || '';
   if (!apiKey && !opts.mock) throw new Error('DEEPSEEK_API_KEY is not set (needed unless --mock is used)');
 
-  // Step 2 — one model call, all packs merged into one system prompt.
-  const messages = buildMessages({
-    agent: { id: 'review', prompt: packs.map((p) => p.text).join('\n\n---\n\n') },
-    diff: numbered,
-    prTitle,
-    prBody,
-    context: ctx.blocks,
-    maxFindings: fileCfg.max_findings,
-    language: fileCfg.language,
-  });
+  // Step 2 — review each cohesive bucket with merged packs + bounded read-only repo tools.
+  const basePrompt = packs.map((p) => p.text).join('\n\n---\n\n');
+  const specPrompt = effectivePacks.map((p) => p.text).join('\n\n---\n\n');
+  const repoTools: RepoTools = {
+    readFile: (path, startLine, endLine) => readRepoLines(root, path, startLine, endLine),
+    grep: (pattern, pathPrefix) => grepRepoPattern(root, pattern, pathPrefix),
+  };
+  const bucketRuns = await runPool(
+    prepared.map((p) => async () => {
+      const isTestsBucket = p.label === 'tests' && prepared.length > 1;
+      const bucketEffort: Effort = isTestsBucket && fileCfg.effort !== 'none' ? 'low' : fileCfg.effort;
+      const messages = buildMessages({
+        agent: { id: 'review', prompt: p.ctx.hasSpecs ? specPrompt : basePrompt },
+        diff: p.numbered,
+        prTitle,
+        prBody,
+        context: p.ctx.blocks,
+        maxFindings: fileCfg.max_findings,
+        language: fileCfg.language,
+      });
+      const res = await callModel(messages, {
+        apiKey,
+        model: fileCfg.model,
+        baseUrl: process.env.AI_REVIEW_BASE_URL || 'https://api.deepseek.com',
+        effort: bucketEffort,
+        maxTokens: fileCfg.max_output_tokens,
+        mockPath: opts.mock,
+        tools: opts.mock || isTestsBucket ? undefined : repoTools,
+        onRetry: (note) => say(`ai-review: retry${prepared.length > 1 ? ` [${p.label}]` : ''} (${note})`),
+      });
+      return { label: p.label, isTestsBucket, result: res };
+    }),
+    2,
+  );
 
-  const result = await callModel(messages, {
-    apiKey,
-    model: fileCfg.model,
-    baseUrl: process.env.AI_REVIEW_BASE_URL || 'https://api.deepseek.com',
-    effort: fileCfg.effort,
-    maxTokens: fileCfg.max_output_tokens,
-    mockPath: opts.mock,
-    onRetry: (note) => say(`ai-review: retry (${note})`),
-  });
+  const totalUsage: Usage = { prompt_tokens: 0, completion_tokens: 0, cache_hit_tokens: 0, cache_miss_tokens: 0 };
+  let totalCostUsd = 0;
+  let totalToolRounds = 0;
+  let totalToolCalls = 0;
+  let anyTruncated = false;
+  let anyDegraded = false;
+  let maxReasoningChars = 0;
+  let effortUsed: Effort = fileCfg.effort;
+  let firstFinishReason = bucketRuns[0]?.result.firstFinishReason ?? 'unknown';
+  const EFFORT_ORDER: Record<Effort, number> = { none: 0, low: 1, high: 2, max: 3 };
+  const allModelFindings = bucketRuns.flatMap((b) => b.result.review.findings);
+  for (const { isTestsBucket, result: r } of bucketRuns) {
+    totalUsage.prompt_tokens += r.usage.prompt_tokens;
+    totalUsage.completion_tokens += r.usage.completion_tokens;
+    totalUsage.cache_hit_tokens += r.usage.cache_hit_tokens;
+    totalUsage.cache_miss_tokens += r.usage.cache_miss_tokens;
+    totalCostUsd += r.cost_usd;
+    totalToolRounds += r.toolRounds;
+    totalToolCalls += r.toolCalls;
+    if (r.truncated) anyTruncated = true;
+    if (r.degraded) anyDegraded = true;
+    if (r.reasoningChars > maxReasoningChars) maxReasoningChars = r.reasoningChars;
+    if (r.firstFinishReason === 'length') firstFinishReason = 'length';
+    if (!isTestsBucket && EFFORT_ORDER[r.effortUsed] < EFFORT_ORDER[effortUsed]) effortUsed = r.effortUsed;
+  }
 
-  // A truncated call that produced no findings is not a clean review. Keep the fact so the
-  // posted text and the exit code can say so, instead of rendering "no findings".
-  const incomplete = result.review.findings.length === 0 && result.truncated;
+  let summary = combineSummaries(bucketRuns);
+  const modelName = bucketRuns[0]?.result.model ?? fileCfg.model;
 
-  // Step 3 — grounding, then dedup, then the deterministic cap.
-  const grounded = groundFindings([...staticHits, ...result.review.findings], diff);
+  // Step 3 — ground against the full diff, dedup, optionally verify candidates, then cap.
+  const baseUrl = process.env.AI_REVIEW_BASE_URL || 'https://api.deepseek.com';
+  const rawVerify = fileCfg.verify_model.trim();
+  const verifyModel =
+    !rawVerify || rawVerify === 'none' || rawVerify === 'off' || rawVerify === 'false'
+      ? ''
+      : rawVerify === 'auto'
+        ? fileCfg.model === 'deepseek-flash'
+          ? 'deepseek-v4-pro'
+          : ''
+        : rawVerify;
+
+  const staticGrounded = groundFindings(staticHits, diff);
+  const modelGrounded = groundFindings(allModelFindings, diff);
+  let candidateFindings = dedupFindings(modelGrounded.kept);
+  let droppedList = [...staticGrounded.dropped, ...modelGrounded.dropped];
+  let verifiedDropped = 0;
+
+  if (verifyModel && candidateFindings.length > 0 && !opts.mock) {
+    const verifiedRes = await verifyCandidates({
+      candidates: candidateFindings,
+      diff,
+      apiKey,
+      model: verifyModel,
+      baseUrl,
+      effort: fileCfg.verify_effort,
+      maxTokens: fileCfg.max_output_tokens,
+      tools: repoTools,
+      onRetry: (note) => say(`ai-review: verify retry (${note})`),
+    });
+    totalUsage.prompt_tokens += verifiedRes.usage.prompt_tokens;
+    totalUsage.completion_tokens += verifiedRes.usage.completion_tokens;
+    totalUsage.cache_hit_tokens += verifiedRes.usage.cache_hit_tokens;
+    totalUsage.cache_miss_tokens += verifiedRes.usage.cache_miss_tokens;
+    totalCostUsd += verifiedRes.cost_usd;
+    totalToolRounds += verifiedRes.toolRounds;
+    totalToolCalls += verifiedRes.toolCalls;
+    if (verifiedRes.truncated) anyTruncated = true;
+    if (verifiedRes.degraded) anyDegraded = true;
+    if (verifiedRes.reasoningChars > maxReasoningChars) maxReasoningChars = verifiedRes.reasoningChars;
+
+    const reGrounded = groundFindings(verifiedRes.review.findings, diff);
+    verifiedDropped = Math.max(0, candidateFindings.length - reGrounded.kept.length);
+    droppedList = [...droppedList, ...reGrounded.dropped];
+    candidateFindings = dedupFindings(reGrounded.kept);
+    if (candidateFindings.length === 0 && staticGrounded.kept.length === 0) {
+      summary = verifiedRes.review.summary;
+    }
+  }
+
+  // A truncated call that produced no findings is not a clean review (exits 2). If a retry
+  // at a lower thinking effort produced findings, surface the degraded fallback metadata anyway.
+  const incomplete = allModelFindings.length === 0 && anyTruncated;
+  const degraded = anyDegraded || anyTruncated;
+
   const RANK: Record<string, number> = { CRITICAL: 3, WARNING: 2, SUGGESTION: 1 };
   const merged = assignIds(
-    dedupFindings(grounded.kept)
+    dedupFindings([...staticGrounded.kept, ...candidateFindings])
       .sort((a, b) => (RANK[b.severity] ?? 0) - (RANK[a.severity] ?? 0))
       .slice(0, fileCfg.max_findings),
   );
 
+  const truncationInfo = degraded
+    ? {
+        truncated: anyTruncated,
+        degraded: anyDegraded,
+        requestedEffort: fileCfg.effort,
+        effortUsed,
+        firstFinishReason,
+        reasoningChars: maxReasoningChars,
+        maxOutputTokens: fileCfg.max_output_tokens,
+      }
+    : null;
+
   const payload = toReviewPayload({
     findings: merged,
-    droppedCount: grounded.dropped.length,
+    droppedCount: droppedList.length,
     diff,
     agent: packs.map((p) => p.id).join('+'),
     failOn: fileCfg.fail_on,
-    summary: result.review.summary,
-    model: result.model,
-    costUsd: result.cost_usd,
+    summary,
+    model: verifyModel && candidateFindings.length + verifiedDropped > 0 ? `${modelName}+${verifyModel}` : modelName,
+    costUsd: totalCostUsd,
     gate: true,
-    contextChars: ctx.chars,
-    diffChars: numbered.length,
-    incomplete: incomplete
-      ? {
-          truncated: result.truncated,
-          firstFinishReason: result.firstFinishReason,
-          reasoningChars: result.reasoningChars,
-          maxOutputTokens: result.maxOutputTokens,
-        }
-      : null,
+    contextChars: totalContextChars,
+    diffChars: totalNumberedDiffChars,
+    incomplete: truncationInfo,
   });
 
   // Step 4 — persist + emit.
@@ -186,18 +328,34 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
         label,
         configSource: source,
         packs: packs.map((p) => p.id),
-        model: result.model,
-        usage: result.usage,
-        cost_usd: result.cost_usd,
-        context_log: ctx.log,
-        summary: result.review.summary,
+        buckets: bucketRuns.map((b) => ({
+          label: b.label,
+          files: prepared.find((p) => p.label === b.label)?.diff.files.length ?? 0,
+          tool_rounds: b.result.toolRounds,
+          tool_calls: b.result.toolCalls,
+          cost_usd: b.result.cost_usd,
+        })),
+        model: modelName,
+        verify_model: verifyModel || null,
+        verified_dropped: verifiedDropped,
+        requested_effort: fileCfg.effort,
+        effort_used: effortUsed,
+        degraded,
+        tool_rounds: totalToolRounds,
+        tool_calls: totalToolCalls,
+        usage: totalUsage,
+        cost_usd: totalCostUsd,
+        context_log: combinedContextLog,
+        summary,
         findings: merged,
-        dropped: grounded.dropped.map((d) => ({ file: d.finding.file, line: d.finding.start_line, reason: d.reason })),
-        incomplete: incomplete
+        dropped: droppedList.map((d) => ({ file: d.finding.file, line: d.finding.start_line, reason: d.reason })),
+        incomplete: truncationInfo
           ? {
-              finish_reason: result.firstFinishReason,
-              reasoning_chars: result.reasoningChars,
-              max_output_tokens: result.maxOutputTokens,
+              finish_reason: firstFinishReason,
+              reasoning_chars: maxReasoningChars,
+              max_output_tokens: fileCfg.max_output_tokens,
+              requested_effort: fileCfg.effort,
+              effort_used: effortUsed,
             }
           : null,
       },
@@ -217,14 +375,22 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     console.log(
       JSON.stringify(
         {
-          summary: result.review.summary,
+          summary,
           findings: merged,
           incomplete,
-          truncated: result.truncated,
-          finish_reason: result.firstFinishReason,
-          max_output_tokens: result.maxOutputTokens,
-          cost_usd: result.cost_usd,
-          usage: result.usage,
+          degraded,
+          truncated: anyTruncated,
+          requested_effort: fileCfg.effort,
+          effort_used: effortUsed,
+          finish_reason: firstFinishReason,
+          max_output_tokens: fileCfg.max_output_tokens,
+          verify_model: verifyModel || null,
+          verified_dropped: verifiedDropped,
+          buckets: bucketRuns.length,
+          tool_rounds: totalToolRounds,
+          tool_calls: totalToolCalls,
+          cost_usd: totalCostUsd,
+          usage: totalUsage,
         },
         null,
         2,
@@ -233,13 +399,17 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
   } else if (opts.format === 'markdown') {
     console.log(payload.body);
   } else if (!opts.quiet || merged.length) {
-    console.log(renderTerminal(payload, merged, grounded.dropped, process.stdout.isTTY === true));
+    console.log(renderTerminal(payload, merged, droppedList, process.stdout.isTTY === true));
   }
 
   const blockers = countBlockers(merged, fileCfg.fail_on);
   if (incomplete) {
     say(
-      `ai-review: INCOMPLETE — the model hit the output limit (${result.reasoningChars} reasoning chars, finish_reason=${result.firstFinishReason}, max_output_tokens=${result.maxOutputTokens}). This is not a clean review.`,
+      `ai-review: INCOMPLETE — the model hit the output limit (${maxReasoningChars} reasoning chars, finish_reason=${firstFinishReason}, max_output_tokens=${fileCfg.max_output_tokens}). This is not a clean review.`,
+    );
+  } else if (degraded) {
+    say(
+      `ai-review: DEGRADED — Attempt 1 hit the output limit (finish_reason=${firstFinishReason}, effort ${fileCfg.effort} -> ${effortUsed}).`,
     );
   }
   if (blockers > 0) {

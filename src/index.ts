@@ -1,4 +1,4 @@
-export { parseDiff, numberedDiff, buildLineIndex } from './diff.ts';
+export { parseDiff, numberedDiff, buildLineIndex, shardDiff } from './diff.ts';
 export { groundFindings, anchorLine } from './grounding.ts';
 export { countBlockers, toReviewPayload } from './gate.ts';
 export { validateReview } from './schema.ts';
@@ -6,7 +6,9 @@ export { dedupFindings } from './dedup.ts';
 export { staticFindings } from './static.ts';
 export { globToRegExp, ignored, parseFlatYaml, loadConfig } from './config.ts';
 export { estimateCost, isPeak, callModel } from './llm.ts';
+export { verifyCandidates } from './verify.ts';
 export { touchedSymbols, buildContext } from './context.ts';
+export { readRepoLines, grepRepoPattern } from './git.ts';
 export { detectGh } from './github.ts';
 export { buildMessages } from './prompt.ts';
 export { loadDotEnv, loadEnv, loadDotEnvFiles, globalKeyFiles } from './env.ts';
