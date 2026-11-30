@@ -9,14 +9,27 @@ export interface Usage {
   cache_miss_tokens: number;
 }
 
+export interface RepoTools {
+  readFile(path: string, startLine?: number, endLine?: number): string;
+  grep(pattern: string, pathPrefix?: string): string;
+}
+
 export interface CallResult {
   review: Review;
   usage: Usage;
   cost_usd: number;
   attempts: number;
+  toolRounds: number;
+  toolCalls: number;
   model: string;
   /** true when any attempt ended with `finish_reason=length`: the output budget ran out. */
   truncated: boolean;
+  /** true when a length-truncated reasoning call had to fall back to a lower effort. */
+  degraded: boolean;
+  /** effort requested by config/caller before any fallback. */
+  requestedEffort: Effort;
+  /** effort used on the final successful attempt. */
+  effortUsed: Effort;
   /** finish_reason of the first response we got back, for diagnostics. */
   firstFinishReason: string;
   /** most reasoning chars seen, across attempts (reasoning is charged to the output budget). */
@@ -32,8 +45,44 @@ export interface LlmOptions {
   effort: Effort;
   maxTokens: number;
   mockPath?: string;
+  tools?: RepoTools;
+  maxToolRounds?: number;
   onRetry?: (note: string) => void;
 }
+
+const TOOL_DEFS = [
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a bounded line range from a repository file to verify callers, callees, or guards outside the diff.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Repo-relative file path, e.g. src/routes/orders.ts' },
+          start_line: { type: 'integer', description: '1-based start line (default 1)' },
+          end_line: { type: 'integer', description: '1-based end line (max 200 lines per call)' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'grep',
+      description: 'Fixed-string search across repository files (returns matches with surrounding lines) to find callers or definitions.',
+      parameters: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: 'Exact identifier or literal string to search for (min 2 chars)' },
+          path_prefix: { type: 'string', description: 'Optional repo-relative directory or file prefix, e.g. src/' },
+        },
+        required: ['pattern'],
+      },
+    },
+  },
+] as const;
 
 /**
  * USD per 1M tokens, `[off-peak, peak]`, copied by hand from DeepSeek's published rates:
@@ -77,11 +126,44 @@ function readUsage(json: any): Usage {
   return { prompt_tokens: prompt, completion_tokens: Number(u.completion_tokens ?? 0), cache_hit_tokens: hit, cache_miss_tokens: miss };
 }
 
+type ChatMsg = Record<string, unknown>;
+
+function addUsage(acc: Usage, u: Usage): void {
+  acc.prompt_tokens += u.prompt_tokens;
+  acc.completion_tokens += u.completion_tokens;
+  acc.cache_hit_tokens += u.cache_hit_tokens;
+  acc.cache_miss_tokens += u.cache_miss_tokens;
+}
+
+function runToolCall(tools: RepoTools, name: string, rawArgs: unknown): string {
+  let args: Record<string, unknown> = {};
+  if (typeof rawArgs === 'string') {
+    try { args = JSON.parse(rawArgs) as Record<string, unknown>; } catch { return `error: invalid JSON arguments for ${name}`; }
+  } else if (rawArgs && typeof rawArgs === 'object') {
+    args = rawArgs as Record<string, unknown>;
+  }
+  if (name === 'read_file') {
+    return tools.readFile(
+      String(args.path ?? ''),
+      args.start_line !== undefined ? Number(args.start_line) : undefined,
+      args.end_line !== undefined ? Number(args.end_line) : undefined,
+    );
+  }
+  if (name === 'grep') {
+    return tools.grep(
+      String(args.pattern ?? ''),
+      args.path_prefix !== undefined ? String(args.path_prefix) : undefined,
+    );
+  }
+  return `error: unknown tool '${name}'`;
+}
+
 async function post(
   opts: LlmOptions,
-  messages: { role: string; content: string }[],
-  extra: { role: string; content: string }[],
+  messages: ChatMsg[],
+  extra: ChatMsg[],
   effort: Effort,
+  allowTools: boolean,
 ) {
   const body: Record<string, unknown> = {
     model: opts.model,
@@ -90,6 +172,10 @@ async function post(
     max_tokens: opts.maxTokens,
     stream: false,
   };
+  if (allowTools) {
+    body.tools = TOOL_DEFS;
+    body.tool_choice = 'auto';
+  }
   if (effort === 'none') body.thinking = { type: 'disabled' };
   else {
     body.thinking = { type: 'enabled' };
@@ -114,51 +200,108 @@ export async function callModel(messages: { role: 'system' | 'user' | 'assistant
       usage: { prompt_tokens: 0, completion_tokens: 0, cache_hit_tokens: 0, cache_miss_tokens: 0 },
       cost_usd: 0,
       attempts: 0,
+      toolRounds: 0,
+      toolCalls: 0,
       model: 'mock',
       truncated: false,
+      degraded: false,
+      requestedEffort: opts.effort,
+      effortUsed: opts.effort,
       firstFinishReason: 'mock',
       reasoningChars: 0,
       maxOutputTokens: opts.maxTokens,
     };
   }
 
-  const extra: { role: string; content: string }[] = [];
+  const NEXT_EFFORT: Record<Effort, Effort | null> = {
+    max: 'high',
+    high: 'low',
+    low: null,
+    none: null,
+  };
+
+  const maxToolRounds = opts.tools ? (opts.maxToolRounds ?? 5) : 0;
+  const toolHistory: ChatMsg[] = [];
+  const retryExtra: ChatMsg[] = [];
   let lastErrors: string[] = [];
-  // Thinking costs output tokens. When the budget runs out mid-reasoning the model
-  // returns empty content, so a retry with the same settings is useless — turn
-  // thinking off after the first failure and keep the answer.
+  // Thinking costs output tokens. When high/max exhausts max_tokens mid-reasoning, step down
+  // to a lower thinking effort (never silently disable thinking with 'none') so reasoning stays active.
   let effort: Effort = opts.effort;
   let truncated = false;
+  let degraded = false;
   let firstFinishReason: string | null = null;
   let reasoningChars = 0;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  let attempt = 1;
+  let toolRounds = 0;
+  let toolCallsCount = 0;
+  const totalUsage: Usage = { prompt_tokens: 0, completion_tokens: 0, cache_hit_tokens: 0, cache_miss_tokens: 0 };
+  let totalCostUsd = 0;
+
+  while (attempt <= 3) {
+    const allowTools = Boolean(opts.tools) && toolRounds < maxToolRounds && retryExtra.length === 0;
     let json: any;
     try {
-      json = await post(opts, messages as any, extra, effort);
+      json = await post(opts, messages as ChatMsg[], [...toolHistory, ...retryExtra], effort, allowTools);
     } catch (e: any) {
       const status = e?.status as number | undefined;
       if (attempt < 3 && (status === 429 || status === 503 || status === 500)) {
         opts.onRetry?.(`HTTP ${status}, retrying`);
         await new Promise((r) => setTimeout(r, 1200 * attempt));
+        attempt++;
         continue;
       }
       throw e;
     }
-    const content: string = json?.choices?.[0]?.message?.content ?? '';
+    const msg = json?.choices?.[0]?.message ?? {};
+    const content: string = msg.content ?? '';
     const usage = readUsage(json);
+    addUsage(totalUsage, usage);
+    totalCostUsd += estimateCost(opts.model, usage);
     const finish = String(json?.choices?.[0]?.finish_reason ?? 'unknown');
     if (firstFinishReason === null) firstFinishReason = finish;
     if (finish === 'length') truncated = true;
-    if (!content.trim()) {
-      const reasoning = String(json?.choices?.[0]?.message?.reasoning_content ?? '').length;
-      if (reasoning > reasoningChars) reasoningChars = reasoning;
-      lastErrors = [`empty response (finish_reason=${finish}, reasoning=${reasoning} chars, completion_tokens=${usage.completion_tokens})`];
-      extra.length = 0;
-      extra.push({ role: 'user', content: 'Your reply was empty. Reply with the JSON object only, no prose and no markdown fence.' });
-      effort = 'none';
-      opts.onRetry?.(lastErrors[0]);
+    const reasoning = String(msg.reasoning_content ?? '').length;
+    if (reasoning > reasoningChars) reasoningChars = reasoning;
+
+    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    if (opts.tools && toolCalls.length > 0 && toolRounds < maxToolRounds) {
+      toolHistory.push({
+        role: 'assistant',
+        content: msg.content ?? '',
+        tool_calls: toolCalls,
+        ...(msg.reasoning_content !== undefined ? { reasoning_content: msg.reasoning_content } : {}),
+      });
+      for (const tc of toolCalls.slice(0, 8)) {
+        const result = runToolCall(opts.tools, String(tc?.function?.name ?? ''), tc?.function?.arguments);
+        toolHistory.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: result,
+        });
+        toolCallsCount++;
+      }
+      toolRounds++;
+      if (toolRounds >= maxToolRounds) {
+        toolHistory.push({ role: 'user', content: 'Tool budget reached. Return the final JSON review object now.' });
+      }
       continue;
     }
+
+    if (!content.trim()) {
+      lastErrors = [`empty response (finish_reason=${finish}, reasoning=${reasoning} chars, completion_tokens=${usage.completion_tokens})`];
+      if (finish === 'length') {
+        const nextEffort = NEXT_EFFORT[effort];
+        if (!nextEffort) break;
+        effort = nextEffort;
+        degraded = true;
+      }
+      retryExtra.length = 0;
+      retryExtra.push({ role: 'user', content: 'Your reply was empty. Reply with the JSON object only, no prose and no markdown fence.' });
+      opts.onRetry?.(`${lastErrors[0]} -> effort=${effort}`);
+      attempt++;
+      continue;
+    }
+
     let parsed: unknown;
     try {
       parsed = JSON.parse(content);
@@ -168,33 +311,41 @@ export async function callModel(messages: { role: 'system' | 'user' | 'assistant
         parsed = JSON.parse(fenced ? fenced[1] : content.replace(/^[^{[]*/, ''));
       } catch {
         lastErrors = ['response was not valid JSON'];
-        extra.length = 0;
-        extra.push({ role: 'assistant', content: content.slice(0, 500) });
-        extra.push({ role: 'user', content: 'That was not valid JSON. Return only the JSON object described in the instructions.' });
+        retryExtra.length = 0;
+        retryExtra.push({ role: 'assistant', content: content.slice(0, 500) });
+        retryExtra.push({ role: 'user', content: 'That was not valid JSON. Return only the JSON object described in the instructions.' });
         opts.onRetry?.('invalid JSON, retrying');
+        attempt++;
         continue;
       }
     }
+
     const v = validateReview(parsed);
     if (!v.review) {
       lastErrors = v.errors;
-      extra.length = 0;
-      extra.push({ role: 'user', content: `That JSON failed validation: ${v.errors.slice(0, 8).join('; ')}. Return corrected JSON for the same review.` });
+      retryExtra.length = 0;
+      retryExtra.push({ role: 'user', content: `That JSON failed validation: ${v.errors.slice(0, 8).join('; ')}. Return corrected JSON for the same review.` });
       opts.onRetry?.(`${v.errors.length} schema error(s), retrying`);
+      attempt++;
       continue;
     }
-    const review = v.review;
+
     return {
-      review,
-      usage,
-      cost_usd: estimateCost(opts.model, usage),
+      review: v.review,
+      usage: totalUsage,
+      cost_usd: totalCostUsd,
       attempts: attempt,
+      toolRounds,
+      toolCalls: toolCallsCount,
       model: opts.model,
       truncated,
+      degraded: degraded || truncated,
+      requestedEffort: opts.effort,
+      effortUsed: effort,
       firstFinishReason: firstFinishReason ?? 'unknown',
       reasoningChars,
       maxOutputTokens: opts.maxTokens,
     };
   }
-  throw new Error(`model did not return a valid review after 3 attempts: ${lastErrors.join('; ')}`);
+  throw new Error(`model did not return a valid review: ${lastErrors.join('; ')}`);
 }

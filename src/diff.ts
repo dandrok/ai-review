@@ -103,3 +103,67 @@ export function buildLineIndex(d: UnifiedDiff): Map<string, Set<number>> {
   }
   return index;
 }
+
+export const isTestFile = (path: string): boolean =>
+  /(^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[^/]+$/i.test(path);
+
+function fileDiffChars(f: FileDiff): number {
+  let chars = f.path.length + 16;
+  for (const h of f.hunks) {
+    chars += h.header.length + 1;
+    for (const l of h.lines) chars += l.text.length + 8;
+  }
+  return chars;
+}
+
+function moduleBucketKey(path: string): string {
+  const parts = path.split('/').filter(Boolean);
+  if (parts.length <= 1) return 'root';
+  return `${parts[0]}/${parts[1]}`;
+}
+
+/**
+ * Keep small diffs single-call; shard large PRs into ~3-5 cohesive directory/layer buckets
+ * with test files isolated in their own bucket.
+ */
+export function shardDiff(diff: UnifiedDiff, maxBuckets = 5): { label: string; diff: UnifiedDiff }[] {
+  const totalChars = diff.files.reduce((sum, f) => sum + fileDiffChars(f), 0);
+  if (diff.files.length <= 6 && totalChars <= 20_000) {
+    return [{ label: 'all', diff }];
+  }
+
+  const testFiles = diff.files.filter((f) => isTestFile(f.path));
+  const srcFiles = diff.files.filter((f) => !isTestFile(f.path));
+  const groups = new Map<string, { label: string; files: FileDiff[]; chars: number }>();
+
+  for (const f of srcFiles) {
+    const key = moduleBucketKey(f.path);
+    const existing = groups.get(key) ?? { label: key, files: [], chars: 0 };
+    existing.files.push(f);
+    existing.chars += fileDiffChars(f);
+    groups.set(key, existing);
+  }
+
+  const maxSrcBuckets = testFiles.length ? Math.max(1, maxBuckets - 1) : maxBuckets;
+  const srcBuckets = [...groups.values()];
+  while (srcBuckets.length > maxSrcBuckets) {
+    srcBuckets.sort((a, b) => a.chars - b.chars);
+    const a = srcBuckets.shift()!;
+    const b = srcBuckets.shift()!;
+    srcBuckets.push({
+      label: `${a.label}+${b.label}`,
+      files: [...a.files, ...b.files],
+      chars: a.chars + b.chars,
+    });
+  }
+
+  const buckets = srcBuckets.sort((a, b) => b.chars - a.chars);
+  if (testFiles.length) {
+    buckets.push({
+      label: 'tests',
+      files: testFiles,
+      chars: testFiles.reduce((s, f) => s + fileDiffChars(f), 0),
+    });
+  }
+  return buckets.map((b) => ({ label: b.label, diff: { files: b.files, raw: diff.raw } }));
+}
