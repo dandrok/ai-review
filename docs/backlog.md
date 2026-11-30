@@ -35,9 +35,8 @@ and one missing secret, and prints exactly what to do about the secret.
 
 ## 3. README drift
 
-**Status:** open.
-**Known:** `core.hooksPath` behaviour is undocumented. `--static-only` does not write
-`.ai-review/last.json` (only a full run does) and that is not stated.
+**Status:** partial (config keys and `--static-only` / `--dry-run` artifact behaviour synced; `core.hooksPath` awaits `#1`).
+**Known:** `core.hooksPath` behaviour is undocumented.
 **Done:** every config key in `src/config.ts` appears in the README config block, and
 each CLI behaviour that writes or does not write an artifact is stated once.
 
@@ -136,71 +135,73 @@ checkout `ref: ${{ github.event.pull_request.head.sha }}` in `templates/review.y
 
 ## 13. Smart context packing instead of blindly raising `budget_chars`
 
-**Status:** partial (`fix/pr-head-sha-and-context-budget` shipped phase 1; callee resolution open).
+**Status:** done (`fix/pr-head-sha-and-context-budget` shipped phase 1; `docs/backlog-review-quality` shipped phase 2).
 **Evidence:** `buildContext()` on `signal-tui` (`feat/input-editing`, 24-file diff, 74k diff chars)
 hit `60014/60000` chars before packing all changed files or any `callers` (`budget exhausted`).
-**Shipped (phase 1):**
+**Shipped:**
 - Skip `file.isNew` from `file` context blocks (already present in full in the diff).
 - Rank modified `src/**` files above test files when packing `file` blocks.
-- Fix `grepSymbols()` placing `--` before `-e` (which silently broke `callers` on every run),
-  include new files in `touchedSymbols()`, and reserve `callersReserve` (`>= MIN_USEFUL`) so
-  `callers` is not starved by modified files.
-**Remaining (phase 2):**
-- Resolve direct relative imported callees outside the diff (`./`, `../` imports like
-  `src/domain/display.ts` called by `src/domain/rows/input.ts`) into a dedicated reserved
-  budget block.
+- Fix `grepSymbols()` placing `--` before `-e`, include new files and `export const`s in
+  `touchedSymbols()`, render `±2` context lines around caller hits, and reserve `callersReserve`.
+- Resolve direct relative imported callees outside the diff (`./`, `../`, including `import type`)
+  into a reserved `calleeReserve` block (`<= 25%` of budget).
 
 ## 14. Control-flow self-check for single-pass `deepseek-flash` reviews
 
-**Status:** partial (`fix/pr-head-sha-and-context-budget` tightened `DISCIPLINE`; benchmark open).
+**Status:** done (`fix/pr-head-sha-and-context-budget` + `docs/backlog-review-quality`).
 **Evidence:** All 3 findings produced by `v0.2.2` on `signal-tui` were false positives
 caused by misreading control flow and loop invariants on files in context (`useRootState.ts`,
 `App.tsx`, `input.ts`).
-**Shipped:** `DISCIPLINE` in `src/prompt.ts` now requires tracing early `return`s, ref vs.
-closure reads, and index clamps before reporting.
-**Remaining:** Benchmark `deepseek-flash` against higher-reasoning DeepSeek models on the
-saved `signal-tui` diff as a regression fixture.
+**Shipped:**
+- `DISCIPLINE` in `src/prompt.ts` requires tracing early `return`s, ref vs. closure reads,
+  index clamps, and intentional contracts before reporting.
+- Synthetic benchmark suite expanded to 21 scenarios in `bench/` (`npm run bench`) covering
+  single-file, cross-file/two-hop, 22-file refactor sharding, adversarial prompt-injection,
+  threshold traps, and clean-trap scenarios.
+**Remaining (in `#17`):** Replay the saved `signal-tui` PR #86 diff (`104ac3b..d6b4a7c`).
 
 ## 15. Never silently disable thinking (`effort = 'none'`) on `finish_reason=length`
 
-**Status:** bug, proven — **highest priority** (`src/llm.ts`, `src/run.ts`, `src/config.ts`).
+**Status:** done (`src/llm.ts`, `src/run.ts`, `src/config.ts`, `src/gate.ts`).
 **Evidence:** On `signal-tui` PR #86 (`24 file(s) changed`, `v0.2.4`, Actions run `46300277307`),
 Attempt 1 (`deepseek-flash`, `effort: high`, `max_output_tokens: 16_000`) exhausted its completion
 budget mid-reasoning (`reasoning=58319 chars, completion_tokens=16000, finish_reason=length`).
 `callModel()` then retried with `effort = 'none'` (`thinking: { type: 'disabled' }`), posting
 4 false positives in 7.9s. Because `findings.length > 0`, `run.ts` kept `incomplete = false` and
 hid the fallback entirely.
-**Done:**
-- Raise `max_output_tokens` for reasoning efforts (e.g. `16_000` -> `32_000`).
-- Fall back `high` -> `low` (keeping thinking enabled), **never** silently to `'none'`.
-- Carry degraded/fallback status in `CallResult` and `run.ts` whenever Attempt 1 hit
-  `finish_reason=length` even if a fallback returned findings.
+**Shipped:**
+- Raised default `max_output_tokens` from `16_000` to `32_000`.
+- Step down `max -> high -> low` (keeping thinking enabled), **never** silently to `'none'`.
+- Propagate `degraded`, `requested_effort`, and `effort_used` into `CallResult`, `toReviewPayload`,
+  `.ai-review/last.json`, and JSON output whenever truncation/downgrade occurs, even when findings > 0.
 
 ## 16. Cohesive module-bucket sharding for large PRs (not blind 1-file isolation)
 
-**Status:** open, design aligned (`src/run.ts`, `src/diff.ts`, `src/context.ts`).
+**Status:** done (`src/run.ts`, `src/diff.ts`, `src/context.ts`).
 **Evidence:** Small 1–6 file PRs finish reasoning inside `16_000` tokens on Attempt 1; 24-file PRs
 overflow reasoning and dilute attention on `deepseek-flash`. Pure 1-file-per-call is counterproductive:
 reviewing `emoji.ts` without `text-input.ts` or `reduce-emoji.ts` without `emoji-completion.ts`
 worsens cross-file hallucinations and misses caller/callee bugs.
-**Done:**
-- Keep small diffs (`<= ~6` files and `<= ~20k` diff chars) as a single call.
-- Shard larger diffs into ~3–5 cohesive directory/layer buckets (isolating test files into their
-  own bucket), reusing the stable system prompt + packs prefix cache across buckets and merging
-  through `groundFindings` + `dedupFindings`.
+**Shipped:**
+- Keep small diffs (`<= 6` files and `<= 20k` diff chars) as a single call.
+- Shard larger diffs via `shardDiff()` into up to 5 cohesive directory/layer buckets (isolating test
+  files at `effort: low` without tools), sharing the prefix-cached system prompt + packs across
+  buckets and merging through `groundFindings` + `dedupFindings` (plus optional `verifyCandidates`).
 
 ## 17. Bounded read-only repo tools (`read_file`, `grep`) + PR #86 benchmark
 
-**Status:** open, design aligned (`src/llm.ts`, `src/git.ts`, `src/run.ts`).
+**Status:** partial — tool loop + synthetic 10-scenario suite shipped; live `signal-tui` PR #86 replay open.
 **Evidence:** On `signal-tui` PR #86, `v0.2.4` produced 4/4 false positives (`emoji.ts` `Tab`/`Esc`,
 `emoji-strip.ts`, `reduce-emoji.ts`, `App.tsx`) while CodeRabbit caught 3 real defects — including
 an outside-diff bug in `PromptBar.tsx:100` (`HINTS.edit` active during completion) and a cross-file
-cursor edge case in `reduce-emoji.ts` ↔ `emoji-completion.ts`. Increasing `budget_chars` blindly
-would feed `deepseek-flash` more noise and still miss unguessed outside-diff files.
-**Done:**
-- Add a capped read-only tool loop (`read_file(path, start, end)`, `grep(pattern)`, ~4–5 rounds
-  per bucket, zero new dependencies) so `deepseek-flash` verifies imported callees and outside-diff
-  callers before emitting a finding.
-- Benchmark `deepseek-flash` (with `#15`–`#17`) vs `deepseek-v4-pro` on the saved `signal-tui`
-  PR #86 range (`104ac3b..d6b4a7c`) as the acceptance bar: 0 of the 4 old false positives and catch
-  CodeRabbit's real cross-file/outside-diff bugs before considering a default model upgrade.
+cursor edge case in `reduce-emoji.ts` ↔ `emoji-completion.ts`.
+**Shipped:**
+- Capped read-only tool loop in `src/llm.ts` + `src/git.ts` (`read_file(path, start_line, end_line)`,
+  `grep(pattern, path_prefix)`, max 5 rounds) with cross-file diff-line anchoring rules in `src/prompt.ts`.
+- Opt-in candidate-only verifier (`src/verify.ts`, `--verify-model auto` → `deepseek-v4-pro` at
+  `verify_effort: low` when candidates > 0). Kept off by default after the 21-scenario benchmark
+  showed `deepseek-flash` alone matches hybrid accuracy (`100%` recall, `83%` clean traps) at ~2.8×
+  lower cost (`$0.0355` vs `$0.0985`) and ~2.5× lower latency (`13.5s` vs `33.2s` avg).
+**Remaining:**
+- Replay `signal-tui` PR #86 (`104ac3b..d6b4a7c`) as the final real-PR acceptance check against
+  CodeRabbit's 3 catches and 0 of the 4 old false positives.
