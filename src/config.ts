@@ -44,14 +44,139 @@ export const DEFAULTS: Config = {
 export const CANDIDATES = ['.ai-review.yml', '.ai-review.yaml', 'ai-review.yml'];
 
 const indentOf = (s: string) => s.length - s.trimStart().length;
-const unquote = (s: string) => s.replace(/^["']|["']$/g, '');
-const stripComment = (s: string) => s.replace(/\s+#.*$/, '').trim();
-const splitInlineList = (v: string) =>
-  v.slice(1, -1).split(',').map((s) => unquote(s.trim())).filter(Boolean);
+const unquote = (s: string) =>
+  s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+    ? s.slice(1, -1)
+    : s;
+
+function stripComment(raw: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#' && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
 
 /** `source:line: detail`, or `source: detail` when the line is unknown. */
 function configError(source: string, line: number | null, detail: string): Error {
   return new Error(`${line === null ? source : `${source}:${line}`}: ${detail}`);
+}
+
+/**
+ * Read a YAML flow list (`[a, b]` on one line or wrapped across multiple lines, including
+ * Prettier's `key:\n  [\n    "a",\n  ]` layout). Fails loudly on unclosed `[` or nested containers.
+ */
+function readFlowList(
+  lines: string[],
+  startLine: number,
+  initialText: string,
+  key: string,
+  source: string,
+): { items: string[]; next: number } {
+  const items: string[] = [];
+  let token = '';
+  let quote: '"' | "'" | null = null;
+  let started = false;
+  let closed = false;
+  let awaitingCommaOrClose = false;
+  let trailing = '';
+
+  const flushToken = (lineIdx: number) => {
+    const raw = token.trim();
+    token = '';
+    if (!raw) return false;
+    const val = unquote(raw);
+    if (!val) throw configError(source, lineIdx + 1, `key "${key}" has an empty list item`);
+    items.push(val);
+    return true;
+  };
+
+  for (let j = startLine; j < lines.length; j++) {
+    const text = j === startLine ? initialText : stripComment(lines[j]);
+    if (!text) continue;
+
+    for (let k = 0; k < text.length; k++) {
+      const ch = text[k];
+      if (closed) {
+        if (!/\s/.test(ch)) trailing += ch;
+        continue;
+      }
+      if (quote) {
+        token += ch;
+        if (ch === '\\' && quote === '"') {
+          if (k + 1 < text.length) token += text[++k];
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (!started) {
+        if (ch === '[') {
+          started = true;
+          continue;
+        }
+        throw configError(source, j + 1, `key "${key}" expected "[" to start list`);
+      }
+      if (/\s/.test(ch)) {
+        if (token) token += ch;
+        continue;
+      }
+      if (awaitingCommaOrClose) {
+        if (ch !== ',' && ch !== ']') {
+          throw configError(source, j + 1, `key "${key}" is missing a comma before "${ch}" in "[" list`);
+        }
+        awaitingCommaOrClose = false;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        token += ch;
+      } else if (ch === '[' || ch === '{') {
+        throw configError(
+          source,
+          j + 1,
+          `key "${key}" has a nested container inside "[", which this flat parser cannot express`,
+        );
+      } else if (ch === ',') {
+        if (!flushToken(j)) throw configError(source, j + 1, `key "${key}" has an empty list item`);
+      } else if (ch === ']') {
+        flushToken(j);
+        closed = true;
+      } else {
+        token += ch;
+      }
+    }
+
+    if (closed) {
+      if (trailing) {
+        throw configError(source, j + 1, `key "${key}" has unexpected trailing content after "]": ${trailing}`);
+      }
+      return { items, next: j + 1 };
+    }
+    if (quote) {
+      throw configError(source, j + 1, `key "${key}" has an unclosed quote in "[" list`);
+    }
+    if (token.trim()) awaitingCommaOrClose = true;
+  }
+
+  throw configError(source, startLine + 1, `key "${key}" has an unclosed "[" list`);
+}
+
+function nextContentLine(lines: string[], start: number): number {
+  for (let j = start; j < lines.length; j++) {
+    if (stripComment(lines[j])) return j;
+  }
+  return -1;
 }
 
 /**
@@ -88,8 +213,8 @@ function readBlockList(
 }
 
 /**
- * Flat key/value YAML (`key: value`, `key: [a, b]`, or a `key:` followed by an indented
- * `- item` block list). Enough for this config, so there is no parser dependency.
+ * Flat key/value YAML (`key: value`, single- or multi-line `key: [a, b]`, or a `key:` followed
+ * by an indented `- item` block list). Enough for this config, so there is no parser dependency.
  *
  * Anything this parser cannot express throws instead of being silently dropped: a user who
  * writes a shape we do not support must see an error, not a config that quietly lost half
@@ -97,7 +222,7 @@ function readBlockList(
  */
 export function parseFlatYaml(src: string, source = '<config>'): Record<string, string | string[]> {
   const out: Record<string, string | string[]> = {};
-  const lines = src.split('\n');
+  const lines = src.replace(/\r\n/g, '\n').split('\n');
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const line = stripComment(rawLine);
@@ -113,19 +238,30 @@ export function parseFlatYaml(src: string, source = '<config>'): Record<string, 
     const [, key, rawValue] = m;
     const value = rawValue.trim();
 
-    if (value.startsWith('[') && value.endsWith(']')) {
-      out[key] = splitInlineList(value);
+    if (value.startsWith('[')) {
+      const { items, next } = readFlowList(lines, i, value, key, source);
+      out[key] = items;
+      i = next - 1;
     } else if (value !== '') {
       out[key] = unquote(value);
     } else {
-      // Empty value: a block sequence may follow at a deeper indent. A sibling at the same
-      // indent ends the list and leaves the key genuinely empty.
-      const { items, next } = readBlockList(lines, i + 1, indentOf(rawLine), key, source);
-      if (items.length) {
+      // Empty value: either an indented `[...]` flow list (e.g. Prettier wrap) or an indented
+      // `- item` block sequence. A sibling at the same indent ends it and leaves the key empty.
+      const keyIndent = indentOf(rawLine);
+      const firstIdx = nextContentLine(lines, i + 1);
+      const firstText = firstIdx === -1 ? '' : stripComment(lines[firstIdx]);
+      if (firstIdx !== -1 && indentOf(lines[firstIdx]) > keyIndent && firstText.startsWith('[')) {
+        const { items, next } = readFlowList(lines, firstIdx, firstText, key, source);
         out[key] = items;
         i = next - 1;
       } else {
-        out[key] = '';
+        const { items, next } = readBlockList(lines, i + 1, keyIndent, key, source);
+        if (items.length) {
+          out[key] = items;
+          i = next - 1;
+        } else {
+          out[key] = '';
+        }
       }
     }
   }

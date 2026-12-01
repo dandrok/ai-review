@@ -13,8 +13,8 @@ function template(name: string, fallback: string): string {
 
 const CONFIG = `# ai-review configuration. Flat keys only.
 model: deepseek-flash
-# optional second-pass verifier when findings > 0 (none/'' = off; auto = deepseek-v4-pro for flash)
-verify_model: none
+# second-pass verifier when candidates > 0 (auto = deepseek-v4-pro for flash; none/'' = off)
+verify_model: auto
 verify_effort: low
 # thinking effort: none | low | high | max   (low = fast, for pre-push; high = PRs)
 effort: high
@@ -25,7 +25,12 @@ max_findings: 8
 budget_chars: 60000
 max_output_tokens: 32000
 packs: [security, correctness, performance]
-ignore: ["**/*.md", "**/*.lock", "**/package-lock.json", "**/dist/**", "**/node_modules/**"]
+ignore:
+  - "**/*.md"
+  - "**/*.lock"
+  - "**/package-lock.json"
+  - "**/dist/**"
+  - "**/node_modules/**"
 language: ""
 post: true
 `;

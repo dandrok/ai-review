@@ -84,16 +84,30 @@ JavaScript. See [Any language, any repo](#any-language-any-repo).
 
 ### C. GitHub Actions
 
-`ai-review init` drops this into the repo; it needs no changes for a normal project:
+`ai-review init` drops this into the repo; it needs no changes for a normal project, and skips cleanly on fork / Dependabot PRs where `DEEPSEEK_API_KEY` is unavailable:
 
 ```yaml
-- uses: actions/checkout@v7
-  with: { fetch-depth: 0 }          # the base branch must exist for the diff
-- run: npx -y @dandrok/ai-review@latest review --base "origin/$BASE_REF" --post
-  env:
-    BASE_REF: ${{ github.base_ref }}   # never interpolate a ref into the script
-    DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-    GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+env:
+  AI_REVIEW_ENABLED: ${{ secrets.DEEPSEEK_API_KEY != '' }}
+steps:
+  - name: ai-review skipped notice
+    if: env.AI_REVIEW_ENABLED != 'true'
+    run: echo "::notice::Skipping ai-review: DEEPSEEK_API_KEY secret is not available..."
+  - uses: actions/checkout@v7
+    if: env.AI_REVIEW_ENABLED == 'true'
+    with:
+      fetch-depth: 0 # the base branch must exist for the diff
+      persist-credentials: false
+  - uses: actions/setup-node@v4
+    if: env.AI_REVIEW_ENABLED == 'true'
+    with: { node-version: 20 }
+  - name: ai-review
+    if: env.AI_REVIEW_ENABLED == 'true'
+    run: npx -y @dandrok/ai-review@latest review --base "origin/$BASE_REF" --post
+    env:
+      BASE_REF: ${{ github.base_ref }}   # never interpolate a ref into the script
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 [↑ Contents](#contents)
@@ -108,7 +122,7 @@ JavaScript. See [Any language, any repo](#any-language-any-repo).
 | 1 | Shard large diffs (`> 6` files or `> 20k` diff chars) into cohesive module buckets (`tests` isolated) and pack context under `budget_chars`: rules, linked/changed specs, repo map, modified files, imported callees, and `±2`-line callers. | free |
 | 2 | Review each bucket with `deepseek-flash` + bounded read-only repo tools (`read_file`, `grep`, max 5 rounds), JSON output, all packs merged into one system prompt (`spec` added automatically when specs are present). | ~$0.001–$0.003 |
 | 3 | Grounding & dedupe: any finding whose file is not in the diff, or whose lines touch no hunk, is dropped; merge duplicates and cap at `max_findings`. | free |
-| 4 | Optional candidate verifier (`--verify-model auto` → `deepseek-v4-pro` at `verify_effort: low`, **only** when LLM candidates > 0; off by default): checks cited hunks + tools to drop extra noise. | $0 off / ~$0.003–$0.01 |
+| 4 | Optional candidate verifier (`--verify-model auto` → `deepseek-v4-pro` at `verify_effort: low`, **only** when LLM candidates > 0; enabled by `init` via `verify_model: auto`, off without config): checks cited hunks + tools to drop extra noise. | $0 clean / ~$0.003 |
 | 5 | Gate: count findings at or above `fail_on`. **The model's own `verdict` field is never used.** | free |
 | 6 | Emit: one GitHub review with inline comments, terminal output, `--format json`/`markdown`, and `.ai-review/last.json` (only full runs write `.ai-review/last.json`; `--static-only` and `--dry-run` do not). | free |
 
@@ -200,7 +214,7 @@ ai-review install-hooks [--pre-commit] [--pre-push]
 | `--fail-on` | `never` \| `critical` \| `warning` \| `any` (default `critical`) |
 | `--effort` | `none` \| `low` \| `high` \| `max` (default `high`; `low` for pre-push) |
 | `--model <name>` | primary model id (default `deepseek-flash`) |
-| `--verify-model <name>` | optional second-pass verifier when findings > 0 (default off; `auto` = `deepseek-v4-pro` for `deepseek-flash`) |
+| `--verify-model <name>` | optional second-pass verifier when findings > 0 (default `auto` in `init`, off without config; `auto` = `deepseek-v4-pro` for `deepseek-flash`) |
 | `--verify-effort <lvl>` | `none` \| `low` \| `high` \| `max` for `verify_model` (default `low`) |
 | `--packs` | `security,correctness,performance,spec` (default: first three; `spec` auto-added when specs exist) |
 | `--max-findings <n>` | cap after dedupe (default `8`, max `50`) |
@@ -263,11 +277,11 @@ The key is never printed, logged, or written to `.ai-review/last.json`; the only
 
 ## Configuration
 
-`.ai-review.yml` in the repo root. Flat keys only — no YAML dependency, so no supply-chain surface. Lists can be inline (`ignore: ["**/dist/**"]`) or a block list (`ignore:` then indented `- item` lines); both are equivalent. A shape this flat parser cannot express (for example a nested mapping) fails with an error naming the file and key rather than being silently dropped.
+`.ai-review.yml` in the repo root. Flat keys only — no YAML dependency, so no supply-chain surface. Lists can be inline (`packs: [security, correctness]`), multi-line flow (`[\n  ...\n]` as Prettier wraps them), or a block list (`ignore:` then indented `- item` lines); all three are equivalent. A shape this flat parser cannot express (for example a nested mapping) fails with an error naming the file and key rather than being silently dropped.
 
 ```yaml
 model: deepseek-flash
-verify_model: none    # optional verifier when findings > 0; auto = deepseek-v4-pro for deepseek-flash
+verify_model: auto    # verifier when candidates > 0; auto = deepseek-v4-pro for deepseek-flash
 verify_effort: low    # none | low | high | max (used by verify_model)
 effort: high          # none | low | high | max
 fail_on: critical     # never | critical | warning | any
@@ -275,7 +289,12 @@ max_findings: 8
 budget_chars: 60000
 max_output_tokens: 32000   # output budget; thinking tokens are spent from it too
 packs: [security, correctness, performance]
-ignore: ["**/*.md", "**/*.lock", "**/dist/**"]
+ignore:
+  - "**/*.md"
+  - "**/*.lock"
+  - "**/package-lock.json"
+  - "**/dist/**"
+  - "**/node_modules/**"
 language: ""          # free-text stack hint for the prompt; "" = let the model infer
 post: true
 ```

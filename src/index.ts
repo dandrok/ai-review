@@ -12,4 +12,4 @@ export { readRepoLines, grepRepoPattern } from './git.ts';
 export { detectGh } from './github.ts';
 export { buildMessages } from './prompt.ts';
 export { loadDotEnv, loadEnv, loadDotEnvFiles, globalKeyFiles } from './env.ts';
-export { ensureGitignore } from './init.ts';
+export { ensureGitignore, initProject } from './init.ts';
