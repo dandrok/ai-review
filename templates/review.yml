@@ -17,14 +17,26 @@ jobs:
   review:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # Fork and Dependabot PRs do not receive repository secrets; gate steps cleanly
+      # instead of failing checkout/review with exit code 2.
+      AI_REVIEW_ENABLED: ${{ secrets.DEEPSEEK_API_KEY != '' }}
     steps:
+      - name: ai-review skipped notice
+        if: env.AI_REVIEW_ENABLED != 'true'
+        run: >-
+          echo "::notice::Skipping ai-review: DEEPSEEK_API_KEY secret is not available (expected on fork or Dependabot PRs; for same-repo PRs, add DEEPSEEK_API_KEY in Settings -> Secrets and variables -> Actions)."
       - uses: actions/checkout@v7
+        if: env.AI_REVIEW_ENABLED == 'true'
         with:
-          fetch-depth: 0 # the base branch must be present for the diff
+          fetch-depth: 0 # the base branch must exist for the diff
+          persist-credentials: false
       - uses: actions/setup-node@v4
+        if: env.AI_REVIEW_ENABLED == 'true'
         with:
           node-version: 20
       - name: ai-review
+        if: env.AI_REVIEW_ENABLED == 'true'
         run: >-
           npx -y @dandrok/ai-review@latest review
           --base "origin/$BASE_REF" --post

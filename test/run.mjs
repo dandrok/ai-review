@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  parseDiff, numberedDiff, groundFindings, countBlockers, validateReview,
+  parseDiff, numberedDiff, groundFindings, anchorLine, countBlockers, validateReview,
   dedupFindings, staticFindings, globToRegExp, estimateCost, loadDotEnv, ensureGitignore,
   toReviewPayload,
   loadDotEnvFiles, globalKeyFiles,
@@ -925,4 +925,159 @@ test('config & cli: verify_model defaults off, auto triggers verifier on deepsee
   } finally {
     server.close();
   }
+});
+
+test('init: generates Prettier-safe config with verify_model auto and fork-safe workflow', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'ai-review-init-'));
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ai-review-emptyhome-'));
+  const git = (args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git(['init', '-q']);
+  git(['config', 'user.email', 't@example.test']);
+  git(['config', 'user.name', 'test']);
+
+  const cli = fileURLToPath(new URL('../dist/ai-review.mjs', import.meta.url));
+  const res = spawnSync(process.execPath, [cli, 'init'], { cwd: repo, encoding: 'utf8' });
+  assert.equal(res.status, 0, `init failed: ${res.stderr}`);
+
+  const cfgText = readFileSync(join(repo, '.ai-review.yml'), 'utf8');
+  assert.match(cfgText, /^verify_model:\s*auto$/m);
+  assert.match(cfgText, /^ignore:\n\s+- "\*\*\/\*\.md"/m);
+  for (const line of cfgText.split('\n')) {
+    if (!line.trimStart().startsWith('#')) {
+      assert.ok(line.length <= 80, `non-comment config line exceeds 80 chars (${line.length}): ${line}`);
+    }
+  }
+  const { config } = loadConfig(repo);
+  assert.equal(config.verify_model, 'auto');
+  assert.deepEqual(config.ignore, ['**/*.md', '**/*.lock', '**/package-lock.json', '**/dist/**', '**/node_modules/**']);
+
+  const wf = readFileSync(join(repo, '.github', 'workflows', 'ai-review.yml'), 'utf8');
+  assert.match(wf, /AI_REVIEW_ENABLED:\s*\$\{\{\s*secrets\.DEEPSEEK_API_KEY != ''\s*\}\}/);
+  assert.match(wf, /if:\s*env\.AI_REVIEW_ENABLED != 'true'/);
+  assert.match(wf, /echo "::notice::/);
+  assert.equal((wf.match(/if:\s*env\.AI_REVIEW_ENABLED == 'true'/g) || []).length, 3, 'checkout, setup-node, and review must all gate on AI_REVIEW_ENABLED');
+  assert.match(wf, /persist-credentials:\s*false/);
+  assert.match(wf, /@dandrok\/ai-review@latest/);
+
+  // Missing API key in local CLI runs must still exit 2 loudly.
+  writeFileSync(join(repo, 'app.ts'), 'export const x = 1;\n');
+  git(['add', 'app.ts']);
+  const missingKeyEnv = { ...process.env, HOME: fakeHome, XDG_CONFIG_HOME: join(fakeHome, '.config') };
+  delete missingKeyEnv.DEEPSEEK_API_KEY;
+  delete missingKeyEnv.AI_REVIEW_API_KEY;
+  const runNoKey = spawnSync(process.execPath, [cli, 'review', '--staged'], {
+    cwd: repo,
+    env: missingKeyEnv,
+    encoding: 'utf8',
+  });
+  assert.equal(runNoKey.status, 2);
+  assert.match(runNoKey.stderr, /DEEPSEEK_API_KEY is not set/);
+});
+
+test('config: parses multi-line flow lists (Prettier style) and rejects malformed ones loudly', () => {
+  const prettierWrapped = [
+    'model: deepseek-flash',
+    'ignore:',
+    '  [',
+    '    "**/*.md",',
+    '    "**/*.lock", # lockfiles',
+    '    "**/dist/**",',
+    '  ]',
+    'packs: [',
+    '  security,',
+    '  correctness,',
+    ']',
+    'effort: low',
+  ].join('\n');
+  const parsed = parseFlatYaml(prettierWrapped, '.ai-review.yml');
+  assert.deepEqual(parsed.ignore, ['**/*.md', '**/*.lock', '**/dist/**']);
+  assert.deepEqual(parsed.packs, ['security', 'correctness']);
+  assert.equal(parsed.effort, 'low');
+
+  assert.deepEqual(parseFlatYaml('ignore: []\n').ignore, []);
+
+  assert.throws(
+    () => parseFlatYaml('ignore:\n  [\n    "**/*.md"\n', '.ai-review.yml'),
+    /\.ai-review\.yml:2:.*unclosed "\[" list/,
+  );
+  assert.throws(
+    () => parseFlatYaml('ignore: [\n  "**/*.md"\n  "**/*.lock"\n]\n', '.ai-review.yml'),
+    /\.ai-review\.yml:3:.*missing a comma/,
+  );
+  assert.throws(
+    () => parseFlatYaml('ignore:\n  [\n    [nested]\n  ]\n', '.ai-review.yml'),
+    /\.ai-review\.yml:3:.*nested container/,
+  );
+  assert.throws(
+    () => parseFlatYaml('ignore: [a] trailing\n', '.ai-review.yml'),
+    /\.ai-review\.yml:1:.*unexpected trailing content/,
+  );
+});
+
+test('grounding & anchoring: avoids lone closing punctuation when substantive diff lines exist', () => {
+  const diff = parseDiff(`diff --git a/src/client.ts b/src/client.ts
+--- a/src/client.ts
++++ b/src/client.ts
+@@ -8,14 +8,16 @@ export async function syncOrder() {
+   const cfg = {
++    unsafe: true,
+   };
++  const res = await fetch(url, {
++    method: 'POST',
++  });
+ }
+ 
+ function helper() {
+   const ok = true;
+ }
+`);
+  const base = { category: 'correctness', title: 'Issue', rationale: 'Why', suggestion: '' };
+
+  // 1. Multi-line range ending on }); anchors on substantive added line (not line 13 `});`).
+  const multi = { ...base, file: 'src/client.ts', start_line: 11, end_line: 13, severity: 'WARNING' };
+  assert.equal(anchorLine(multi, diff), 11);
+
+  // 2. Range mixing context + added + closing `};` prefers the substantive added line (line 9).
+  const mixed = { ...base, file: 'src/client.ts', start_line: 8, end_line: 10, severity: 'WARNING' };
+  assert.equal(anchorLine(mixed, diff), 9);
+
+  // 3. Single-line finding directly on `});` (line 13) snaps upward to preceding substantive `+` line (12).
+  const loneClose = { ...base, file: 'src/client.ts', start_line: 13, end_line: 13, severity: 'WARNING' };
+  const grounded = groundFindings([loneClose], diff);
+  assert.equal(grounded.kept.length, 1);
+  assert.equal(grounded.kept[0].start_line, 12);
+  assert.equal(grounded.kept[0].end_line, 12);
+  const payload = toReviewPayload({
+    findings: grounded.kept, droppedCount: 0, diff, agent: 'correctness',
+    failOn: 'critical', summary: 's', model: 'm', costUsd: 0, gate: true, contextChars: 0, diffChars: 0,
+  });
+  assert.equal(payload.comments[0].line, 12);
+
+  // 4. Closing brace of a different block after a blank line stays in its immediate block (line 17, not jumping to line 12).
+  const helperClose = { ...base, file: 'src/client.ts', start_line: 18, end_line: 18, severity: 'SUGGESTION' };
+  assert.equal(anchorLine(helperClose, diff), 17);
+
+  // 5. Hunk with only punctuation still anchors cleanly without dropping.
+  const punctDiff = parseDiff(`diff --git a/src/only.ts b/src/only.ts
+--- a/src/only.ts
++++ b/src/only.ts
+@@ -1,1 +1,1 @@
+-};
++};
+`);
+  const onlyPunct = { ...base, file: 'src/only.ts', start_line: 1, end_line: 1, severity: 'SUGGESTION' };
+  assert.equal(groundFindings([onlyPunct], punctDiff).kept.length, 1);
+  assert.equal(anchorLine(onlyPunct, punctDiff), 1);
+});
+
+test('prompt: instructs against unseen-code guessing and lone closing-brace anchors', () => {
+  const msgs = buildMessages({
+    agent: { id: 'correctness', prompt: 'Check correctness.' },
+    diff: '+1| const x = 1;',
+    context: [],
+    maxFindings: 8,
+    language: 'TypeScript',
+  });
+  assert.match(msgs[0].content, /Never guess what unseen helpers/i);
+  assert.match(msgs[1].content, /never a lone closing brace\/paren/i);
 });
