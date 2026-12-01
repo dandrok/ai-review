@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/dandrok/ai-review/compare/v0.3.0...v0.3.1) (2026-12-01)
+
+
+### Fixed
+
+* gate init workflow, parse Prettier flow lists, and harden inline anchoring ([7b7c4d7](https://github.com/dandrok/ai-review/commit/7b7c4d7e9b89ce64544a2c9090699f758b866a5f))
+* gate init workflow, parse Prettier flow lists, and harden inline… ([9edbebc](https://github.com/dandrok/ai-review/commit/9edbebc3bad8e9a94b9a2cd34128fba90572715c))
+
 ## [0.3.0](https://github.com/dandrok/ai-review/compare/v0.2.4...v0.3.0) (2026-11-30)
 
 
