@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/dandrok/ai-review/compare/v0.3.1...v0.4.0) (2026-12-07)
+
+
+### Added
+
+* **review:** render the summary as a severity index, not three copies of the review ([317979b](https://github.com/dandrok/ai-review/commit/317979bf5bcbb3a98b03e00bb27b41ffb26e1140))
+* **review:** render the summary as a severity index, not three copies of the review ([8461e04](https://github.com/dandrok/ai-review/commit/8461e04f5c4f692a7da7422e6b6c681f414ebb4a))
+
+
+### Fixed
+
+* **review:** resolve the PR context after .env, and give every payload its links ([8c0546f](https://github.com/dandrok/ai-review/commit/8c0546f3bb5c5ad78cc918178f5801ff5fa32206))
+
 ## [0.3.1](https://github.com/dandrok/ai-review/compare/v0.3.0...v0.3.1) (2026-12-01)
 
 
