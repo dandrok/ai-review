@@ -140,6 +140,8 @@ export interface ReviewPayload {
   comments: { path: string; line: number; body: string }[];
   /** Plain-text header for the terminal, without markdown decoration. */
   headline: string;
+  /** The model's summary, for terminals that have no body to scroll. */
+  summary: string;
   /** Plain-text run facts for the terminal. */
   diagnostics: string;
   /** Plain-text explanation when the body has no findings (clean or incomplete). */
@@ -255,6 +257,7 @@ export function toReviewPayload(opts: {
     event,
     comments,
     headline,
+    summary: opts.summary.trim(),
     diagnostics: `${diagnostics}\n${TRUST_LINE}`,
     notes,
     body: parts.filter((p) => p.trim()).join('\n\n'),
@@ -268,9 +271,15 @@ export function renderTerminal(payload: ReviewPayload, findings: Finding[], drop
   lines.push('');
   // With no findings the body is prose (a summary, or the "incomplete" explanation), not an
   // index: print it verbatim so a truncated review never looks like a clean one.
-  if (!findings.length && payload.notes) {
-    lines.push(payload.notes);
-    lines.push('');
+  if (!findings.length) {
+    if (payload.summary) {
+      lines.push(payload.summary);
+      lines.push('');
+    }
+    if (payload.notes) {
+      lines.push(payload.notes);
+      lines.push('');
+    }
   }
   for (const f of findings) {
     const sev = f.severity === 'CRITICAL' ? paint('31;1', 'CRITICAL') : f.severity === 'WARNING' ? paint('33;1', 'WARNING') : paint('36', 'SUGGESTION');

@@ -314,6 +314,62 @@ test('output: the terminal prints plain text, never the body markup', () => {
   const t = renderTerminal(truncated, [], [], false);
   assert.match(t, /did not finish/);
   assert.ok(!/no findings/.test(t), 'a truncated review must never read as clean');
+
+  // A clean review is only its summary: dropping it left the terminal with a bare header.
+  const clean = toReviewPayload({ ...opts, findings: [] });
+  const c = renderTerminal(clean, [], [], false);
+  assert.match(c, /s\n/, 'the model summary still prints when there is nothing else to say');
+  assert.match(c, /Nothing worth flagging/);
+});
+
+test('output: a .env-provided token reaches the poster, and the posted body deep-links', () => {
+  // Two regressions this pins, both found by the tool reviewing itself:
+  //  1. detectGh() ran before loadEnv(), so a token kept in .env was invisible and --post
+  //     silently posted nothing;
+  //  2. the model path built its payload without the link context, so every posted finding
+  //     rendered as a bare title with no jump to the code.
+  // The CLI loads .env relative to its own cwd, so running from a nested directory is what makes
+  // the ordering observable: only runReview's loadEnv() can supply the repo root .env there.
+  const home = mkdtempSync(join(tmpdir(), 'ai-review-home-'));
+  const repo = mkdtempSync(join(tmpdir(), 'ai-review-link-'));
+  const nested = join(repo, 'src');
+  mkdirSync(nested);
+  const git = (args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+  git(['init', '-q']);
+  git(['config', 'user.email', 't@example.test']);
+  git(['config', 'user.name', 'test']);
+  writeFileSync(join(repo, 'app.js'), 'export const a = 1;\n');
+  git(['add', '.']);
+  git(['commit', '-qm', 'init']);
+  writeFileSync(join(repo, 'app.js'), 'export const a = 1;\nexport const b = 2;\n');
+  // Only .env carries the token, repo and PR number: nothing in the real environment may leak in.
+  // (detectGh needs all three plus a SHA, which is why it cannot run before loadEnv.)
+  writeFileSync(join(repo, '.env'), 'GITHUB_TOKEN=ghp_dummy\nGITHUB_REPOSITORY=acme/app\nPR_NUMBER=7\n');
+  writeFileSync(
+    join(repo, 'mock.json'),
+    JSON.stringify({
+      summary: 'Adds b.',
+      verdict: 'comment',
+      findings: [{ file: 'app.js', start_line: 2, end_line: 2, severity: 'WARNING', category: 'correctness', title: 'b is untyped', rationale: 'No annotation.', suggestion: '' }],
+    }),
+  );
+
+  const cli = fileURLToPath(new URL('../dist/ai-review.mjs', import.meta.url));
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), GITHUB_SHA: 'deadbeef' };
+  delete env.GITHUB_TOKEN;
+  delete env.GH_TOKEN;
+  delete env.GITHUB_REPOSITORY;
+  const r = spawnSync(
+    process.execPath,
+    [cli, 'review', '--worktree', '--mock', join(repo, 'mock.json'), '--format', 'markdown', '--no-post', '--quiet'],
+    { cwd: nested, encoding: 'utf8', env },
+  );
+  assert.equal(r.status, 0, `expected a clean run; got ${r.status}: ${r.stderr}`);
+  assert.match(
+    r.stdout,
+    /\[b is untyped\]\(https:\/\/github\.com\/acme\/app\/blob\/deadbeef\/app\.js#L2\)/,
+    `the posted body must deep-link each finding:\n${r.stdout}${r.stderr}`,
+  );
 });
 
 test('git: mnemonic prefixes and quoted paths cannot silently drop findings', () => {

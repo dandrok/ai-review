@@ -95,10 +95,6 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     max_findings: opts.maxFindings,
     packs: opts.packs,
   } as Partial<Config>);
-  // Detected before rendering, not just before posting: the review body deep-links each finding
-  // to its blob line, which needs the repository and the reviewed commit.
-  const wantPost = opts.post ?? (process.env.AI_REVIEW_POST !== 'false' && fileCfg.post);
-  const gh = wantPost ? detectGh() : null;
 
   const base = opts.base ?? (opts.mode === 'range' ? defaultBase() : null);
   const { raw, label } = diffFor(opts.mode, base);
@@ -118,6 +114,12 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
   // Step 0 — free, deterministic.
   const staticHits = staticFindings(diff);
   say(`ai-review: ${diff.files.length} file(s) changed, ${staticHits.length} static hit(s) · ${label}`);
+
+  // Loaded before anything can render or post: a token kept in .env is the normal local case,
+  // and every payload below links each finding to the reviewed blob. detectGh only reads env and
+  // the event file; it never talks to the network, so this is safe even with --no-post.
+  loadEnv(root, root);
+  const gh = detectGh();
 
   if (opts.staticOnly) {
     const payload = toReviewPayload({
@@ -163,7 +165,6 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     return { exitCode: 0 };
   }
 
-  loadEnv(root, root);
   const apiKey = process.env.DEEPSEEK_API_KEY || process.env.AI_REVIEW_API_KEY || '';
   if (!apiKey && !opts.mock) throw new Error('DEEPSEEK_API_KEY is not set (needed unless --mock is used)');
 
@@ -318,6 +319,7 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     contextChars: totalContextChars,
     diffChars: totalNumberedDiffChars,
     incomplete: truncationInfo,
+    link: gh,
   });
 
   // Step 4 — persist + emit.
@@ -368,7 +370,8 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     ),
   );
 
-  if (gh) {
+  const wantPost = opts.post ?? (process.env.AI_REVIEW_POST !== 'false' && fileCfg.post);
+  if (wantPost && gh) {
     const res = await postReview(gh, payload);
     say(`ai-review: posted review to ${gh.repo}#${gh.pr} (${res.inline} inline${res.fallback ? ', summary-only fallback' : ''})`);
   }
