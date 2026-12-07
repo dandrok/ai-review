@@ -95,6 +95,10 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     max_findings: opts.maxFindings,
     packs: opts.packs,
   } as Partial<Config>);
+  // Detected before rendering, not just before posting: the review body deep-links each finding
+  // to its blob line, which needs the repository and the reviewed commit.
+  const wantPost = opts.post ?? (process.env.AI_REVIEW_POST !== 'false' && fileCfg.post);
+  const gh = wantPost ? detectGh() : null;
 
   const base = opts.base ?? (opts.mode === 'range' ? defaultBase() : null);
   const { raw, label } = diffFor(opts.mode, base);
@@ -119,7 +123,7 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     const payload = toReviewPayload({
       findings: staticHits, droppedCount: 0, diff, agent: 'static', failOn: fileCfg.fail_on,
       summary: 'Deterministic scan only (no model call).', model: 'static', costUsd: 0, gate: true,
-      contextChars: 0, diffChars: raw.length,
+      contextChars: 0, diffChars: raw.length, link: gh,
     });
     if (opts.format === 'json') console.log(JSON.stringify({ findings: staticHits }, null, 2));
     else console.log(renderTerminal(payload, staticHits, [], process.stdout.isTTY === true));
@@ -364,8 +368,6 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     ),
   );
 
-  const wantPost = opts.post ?? (process.env.AI_REVIEW_POST !== 'false' && fileCfg.post);
-  const gh = wantPost ? detectGh() : null;
   if (gh) {
     const res = await postReview(gh, payload);
     say(`ai-review: posted review to ${gh.repo}#${gh.pr} (${res.inline} inline${res.fallback ? ', summary-only fallback' : ''})`);

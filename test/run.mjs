@@ -9,6 +9,7 @@ import {
   parseDiff, numberedDiff, groundFindings, anchorLine, countBlockers, validateReview,
   dedupFindings, staticFindings, globToRegExp, estimateCost, loadDotEnv, ensureGitignore,
   toReviewPayload,
+  renderTerminal,
   loadDotEnvFiles, globalKeyFiles,
   parseFlatYaml, loadConfig, ignored, callModel,
   detectGh, buildContext, buildMessages, touchedSymbols,
@@ -195,13 +196,14 @@ test('env: one global key file serves every repo', () => {
   assert.equal(globalKeyFiles(home, '/tmp/xdg-root')[0], '/tmp/xdg-root/ai-review/env');
   delete process.env.XDG_CONFIG_HOME;
 });
-test('output: inline comments are flat, the summary has one expand with one copy block', () => {
+test('output: inline comments are flat, the summary is a one-line index with one copy block', () => {
   const diff = parseDiff(`diff --git a/src/db.ts b/src/db.ts
 --- a/src/db.ts
 +++ b/src/db.ts
 @@ -1,1 +1,2 @@
  const q = 1;
 +  const rows = await query('select * from docs where id = $1', [id]);
++  return rows.rows;
 `);
   const mk = (line, sev) => ({
     file: 'src/db.ts', start_line: line, end_line: line, severity: sev, category: 'security',
@@ -211,6 +213,7 @@ test('output: inline comments are flat, the summary has one expand with one copy
   const payload = toReviewPayload({
     findings: [mk(2, 'CRITICAL'), mk(3, 'WARNING')], droppedCount: 1, diff, agent: 'security+correctness',
     failOn: 'critical', summary: 's', model: 'm', costUsd: 0.001, gate: true, contextChars: 0, diffChars: 0,
+    link: { repo: 'acme/app', sha: 'abc123' },
   });
 
   // inline comments: nothing to expand, nothing to click
@@ -218,19 +221,99 @@ test('output: inline comments are flat, the summary has one expand with one copy
     assert.ok(!c.body.includes('<details>'), 'inline comment must not nest an expand');
     assert.ok(!c.body.includes('```'), 'no copy fence per finding: copying is a whole-review action');
     assert.match(c.body, /<!-- ai-review:v1 /);
+    assert.match(c.body, /\n\n[^*_\n]/, 'the reason is its own paragraph, never glued to the meta line');
+    assert.ok(!c.body.includes('<tenant>'), 'an angle-bracket title cannot be eaten by GitHub HTML sanitising');
   }
 
-  // summary: exactly one expand, one fence, containing every finding
-  assert.equal((payload.body.match(/<details>/g) || []).length, 1);
-  assert.equal((payload.body.match(/<\/details>/g) || []).length, 1);
-  assert.match(payload.body, /All 2 finding\(s\)/);
+  // the body is an index: one collapsible per severity tier plus one for the batch prompt
+  assert.match(payload.body, /## Actionable comments/);
+  assert.match(payload.body, /<summary><b>🔴 Critical<\/b> · 1<\/summary>/);
+  assert.match(payload.body, /<summary><b>🟡 Warning<\/b> · 1<\/summary>/);
+  assert.match(payload.body, /<summary><b>Prompt to fix all issues<\/b><\/summary>/);
+  assert.equal((payload.body.match(/<details>/g) || []).length, 3);
+  assert.equal((payload.body.match(/<\/details>/g) || []).length, 3);
+
+  // no duplicated review: no severity table, and reasoning lives only in the inline thread
+  assert.ok(!/\| Sev \| Finding \|/.test(payload.body), 'the old severity table is gone');
+  const visible = payload.body.slice(0, payload.body.indexOf('<summary><b>Prompt to fix all issues'));
+  assert.ok(!visible.includes('No tenant_id predicate'), 'the index carries no reasoning the thread already has');
+
+  // one skip-free index line per finding, linked to the reviewed blob line
+  for (const line of [2, 3]) {
+    assert.match(payload.body, new RegExp(`Missing &lt;tenant&gt; scope ${line}\\]\\(https://github\\.com/acme/app/blob/abc123/src/db\\.ts#L${line}\\)`));
+  }
+
+  // one fence for the whole review, and it is the agent brief we already like
   assert.equal((payload.body.match(/```text/g) || []).length, 1, 'one copy block for the whole review');
   const prompt = payload.body.slice(payload.body.indexOf('```text'));
   assert.match(prompt, /id: security-2-db\.ts:2/);
   assert.match(prompt, /id: security-3-db\.ts:3/);
   assert.match(prompt, /SKIPPED/);
   assert.match(prompt, /Findings \(2\)/);
-  assert.match(payload.body, /Missing &lt;tenant&gt; scope 2/);
+
+  // terminal rendering gets plain text, never markup from the body
+  assert.ok(!/[#<]/.test(payload.headline), `headline must be plain: ${payload.headline}`);
+  assert.ok(!payload.diagnostics.includes('<'), 'diagnostics must be plain text');
+});
+
+test('output: without a link context the index stays readable and adds no dead URL', () => {
+  const diff = parseDiff(`diff --git a/src/db.ts b/src/db.ts
+--- a/src/db.ts
++++ b/src/db.ts
+@@ -1,1 +1,2 @@
+ const q = 1;
++  const rows = await query('select * from docs');
+`);
+  const payload = toReviewPayload({
+    findings: [{ file: 'src/db.ts', start_line: 2, end_line: 2, severity: 'SUGGESTION', category: 'correctness', title: 'Unbounded query', rationale: 'Scans every document.', suggestion: '' }],
+    droppedCount: 0, diff, agent: 'correctness', failOn: 'critical', summary: 's',
+    model: 'm', costUsd: 0, gate: true, contextChars: 0, diffChars: 0,
+  });
+  assert.ok(!/https:\/\/github\.com/.test(payload.body), 'no link without repo and sha');
+  assert.match(payload.body, /1\. \*\*Unbounded query\*\* — `src\/db\.ts:2`/);
+
+  // A finding GitHub will not anchor gets no thread, so its reason must survive in the index.
+  const unanchored = toReviewPayload({
+    findings: [{ file: 'src/db.ts', start_line: 99, end_line: 99, severity: 'SUGGESTION', category: 'correctness', title: 'Unbounded query', rationale: 'Scans every document.', suggestion: '' }],
+    droppedCount: 0, diff, agent: 'correctness', failOn: 'critical', summary: 's',
+    model: 'm', costUsd: 0, gate: true, contextChars: 0, diffChars: 0,
+  });
+  assert.equal(unanchored.comments.length, 0);
+  assert.match(unanchored.body, /— Scans every document\./);
+});
+
+test('output: the terminal prints plain text, never the body markup', () => {
+  const diff = parseDiff(`diff --git a/src/db.ts b/src/db.ts
+--- a/src/db.ts
++++ b/src/db.ts
+@@ -1,1 +1,2 @@
+ const q = 1;
++  const rows = await query('select * from docs where id = $1', [id]);
+`);
+  const findings = [
+    { file: 'src/db.ts', start_line: 2, end_line: 2, severity: 'CRITICAL', category: 'security', title: 'Missing tenant scope', rationale: 'Any user can read another tenant document.', suggestion: 'Add and tenant_id = $2.' },
+  ];
+  const opts = {
+    findings, droppedCount: 2, diff, agent: 'security', failOn: 'critical', summary: 's',
+    model: 'deepseek-flash', costUsd: 0.001, gate: true, contextChars: 10, diffChars: 20,
+    link: { repo: 'acme/app', sha: 'abc123' },
+  };
+  const payload = toReviewPayload(opts);
+  const out = renderTerminal(payload, findings, [], false);
+  assert.match(out, /AI review — 1 blocker, 1 finding · changes requested/);
+  assert.ok(!out.includes('<details>') && !out.includes('<summary>'), 'no HTML in the terminal');
+  assert.ok(!out.includes('## Actionable comments') && !out.includes('<!-- ai-review:'), 'no body markup leaked');
+  assert.match(out, /Missing tenant scope/, 'the terminal still prints the finding in full');
+  assert.match(out, /deepseek-flash · security · 1 kept, 2 dropped as ungrounded/);
+  assert.match(out, /A human merges\./);
+
+  // A review that did not finish must explain itself in the terminal too.
+  const truncated = toReviewPayload({
+    ...opts, findings: [], incomplete: { truncated: true, firstFinishReason: 'length', reasoningChars: 100, maxOutputTokens: 200 },
+  });
+  const t = renderTerminal(truncated, [], [], false);
+  assert.match(t, /did not finish/);
+  assert.ok(!/no findings/.test(t), 'a truncated review must never read as clean');
 });
 
 test('git: mnemonic prefixes and quoted paths cannot silently drop findings', () => {

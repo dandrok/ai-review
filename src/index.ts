@@ -1,6 +1,6 @@
 export { parseDiff, numberedDiff, buildLineIndex, shardDiff } from './diff.ts';
 export { groundFindings, anchorLine } from './grounding.ts';
-export { countBlockers, toReviewPayload } from './gate.ts';
+export { countBlockers, toReviewPayload, renderTerminal } from './gate.ts';
 export { validateReview } from './schema.ts';
 export { dedupFindings } from './dedup.ts';
 export { staticFindings } from './static.ts';
