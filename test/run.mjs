@@ -356,9 +356,20 @@ test('output: a .env-provided token reaches the poster, and the posted body deep
 
   const cli = fileURLToPath(new URL('../dist/ai-review.mjs', import.meta.url));
   const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), GITHUB_SHA: 'deadbeef' };
-  delete env.GITHUB_TOKEN;
-  delete env.GH_TOKEN;
-  delete env.GITHUB_REPOSITORY;
+  // Strip every GitHub Actions variable: on a runner GITHUB_EVENT_PATH points at a real event
+  // whose pull_request.head.sha (correctly) wins over GITHUB_SHA, which is exactly the isolation
+  // this test needs to assert the values it wrote into .env.
+  for (const key of [
+    'GITHUB_TOKEN',
+    'GH_TOKEN',
+    'GITHUB_REPOSITORY',
+    'GITHUB_EVENT_PATH',
+    'GITHUB_REF',
+    'GITHUB_EVENT_NAME',
+    'PR_NUMBER',
+  ]) {
+    delete env[key];
+  }
   const r = spawnSync(
     process.execPath,
     [cli, 'review', '--worktree', '--mock', join(repo, 'mock.json'), '--format', 'markdown', '--no-post', '--quiet'],
