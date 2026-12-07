@@ -87,3 +87,26 @@ A repo with no Node and no Docker has no install path.
 
 **Revisit if:** npm starts installing devDependencies before `prepare`, or the build is
 rewritten to need no build-time dependency.
+
+## 9. The review body is an index, not a second copy of the review.
+
+One collapsible per severity, one linked line per finding, then **one** fence holding the
+whole review as an agent brief. The reasoning lives in the inline thread, where it is
+already anchored to the line it is about.
+
+**Why:** every finding used to appear three times in one body — severity table, a full
+block inside the expand, and again inside the prompt fence — on top of its inline comment.
+Three renderings of one sentence is what readers call noise, and it buries the one thing
+the body is for: which findings exist and where. A finding is stated once per surface.
+
+**What is deliberately kept:** the prompt fence, verbatim. It is addressed to an agent that
+must verify each lead and is allowed to skip it; making it shorter would make it dumber.
+
+**Cost accepted:** a reader who never opens an inline thread now sees only a one-line
+summary of each finding. When a finding cannot be anchored (GitHub refused the line), it has
+no thread, so its reason is appended to its index line — nothing is lost, at the price of
+one longer line in an uncommon case.
+
+**Revisit if:** GitHub adds a real per-comment expand affordance, or review bodies start
+being read by machines that want the structured payload — that is what `--format json`
+and `.ai-review/last.json` are for.

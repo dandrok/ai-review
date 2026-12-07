@@ -115,11 +115,17 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
   const staticHits = staticFindings(diff);
   say(`ai-review: ${diff.files.length} file(s) changed, ${staticHits.length} static hit(s) · ${label}`);
 
+  // Loaded before anything can render or post: a token kept in .env is the normal local case,
+  // and every payload below links each finding to the reviewed blob. detectGh only reads env and
+  // the event file; it never talks to the network, so this is safe even with --no-post.
+  loadEnv(root, root);
+  const gh = detectGh();
+
   if (opts.staticOnly) {
     const payload = toReviewPayload({
       findings: staticHits, droppedCount: 0, diff, agent: 'static', failOn: fileCfg.fail_on,
       summary: 'Deterministic scan only (no model call).', model: 'static', costUsd: 0, gate: true,
-      contextChars: 0, diffChars: raw.length,
+      contextChars: 0, diffChars: raw.length, link: gh,
     });
     if (opts.format === 'json') console.log(JSON.stringify({ findings: staticHits }, null, 2));
     else console.log(renderTerminal(payload, staticHits, [], process.stdout.isTTY === true));
@@ -159,7 +165,6 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     return { exitCode: 0 };
   }
 
-  loadEnv(root, root);
   const apiKey = process.env.DEEPSEEK_API_KEY || process.env.AI_REVIEW_API_KEY || '';
   if (!apiKey && !opts.mock) throw new Error('DEEPSEEK_API_KEY is not set (needed unless --mock is used)');
 
@@ -314,6 +319,7 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
     contextChars: totalContextChars,
     diffChars: totalNumberedDiffChars,
     incomplete: truncationInfo,
+    link: gh,
   });
 
   // Step 4 — persist + emit.
@@ -365,8 +371,7 @@ export async function runReview(opts: RunOptions): Promise<{ exitCode: number }>
   );
 
   const wantPost = opts.post ?? (process.env.AI_REVIEW_POST !== 'false' && fileCfg.post);
-  const gh = wantPost ? detectGh() : null;
-  if (gh) {
+  if (wantPost && gh) {
     const res = await postReview(gh, payload);
     say(`ai-review: posted review to ${gh.repo}#${gh.pr} (${res.inline} inline${res.fallback ? ', summary-only fallback' : ''})`);
   }

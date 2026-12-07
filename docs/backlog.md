@@ -205,3 +205,24 @@ cursor edge case in `reduce-emoji.ts` ↔ `emoji-completion.ts`.
 **Remaining:**
 - Replay `signal-tui` PR #86 (`104ac3b..d6b4a7c`) as the final real-PR acceptance check against
   CodeRabbit's 3 catches and 0 of the 4 old false positives.
+
+## 18. A repo-committed `.env` decides where a review is posted
+
+**Status:** open — found by the tool reviewing PR #12 (2026-06, `feat/review-severity-index`).
+**Evidence:** `loadEnv()` (`src/env.ts:75`) loads the *reviewed repo's* `.env` before
+`detectGh()` (`src/run.ts`), and `detectGh()` reads `GITHUB_REPOSITORY`, `PR_NUMBER`,
+`GITHUB_TOKEN` and `GITHUB_SHA` straight from `process.env` (`src/github.ts:11-34`). Repo
+`.env` files are read before the global key file and never override a real environment
+variable, so a committed `.env` can supply `GITHUB_REPOSITORY=attacker/repo` while the token
+still resolves from the operator's `~/.config/ai-review/env`. A local `--post` run in a cloned
+untrusted repo would then publish a review, under the operator's token, to a repository of the
+repo's choosing. Same shape as the older risk in `AI_REVIEW_BASE_URL` (a repo `.env` can point
+the endpoint at a host of its choosing while `DEEPSEEK_API_KEY` comes from the key file).
+**Why it was not fixed in #12:** pre-existing on `main` (`loadEnv` at 162 already ran before
+`detectGh` at 368), and `#12` deliberately relies on that ordering so a token kept in `.env`
+still posts. Fixing it means separating "secrets may come from the repo" from "the
+*destination* may not", which is its own change with its own tests.
+**Direction:** snapshot destination variables (`GITHUB_REPOSITORY`, `PR_NUMBER`, `GITHUB_REF`,
+`GITHUB_EVENT_PATH`, `AI_REVIEW_BASE_URL`) from the ambient environment *before* `loadEnv`,
+and let repo `.env` supply only credentials. Worth doing for anything that acts on a
+destination, not just GitHub.

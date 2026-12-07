@@ -174,10 +174,55 @@ Inline comments are **flat** — nothing to expand, nothing to click, readable o
 >
 > `<!-- ai-review:v1 {"v":1,"id":"security-2-export.ts:5","rule":"security","severity":"CRITICAL","file":"src/export.ts","line":5} -->`
 
-The **summary review** is the essay: a severity table, then **one** `<details>` that holds every finding
-plus a single `text` fence restating the whole review as a batch instruction for an agent.
-One expand and one copy block per review, not one per finding — a review with eight findings
-should not be eight things to click.
+The **summary review** is an index, not an essay. One collapsible per severity, one line per
+finding, each a link to the blob line at the reviewed commit — the reasoning stays in the
+inline thread, where it is already anchored to the code. A finding appears **once** in the body:
+no severity table repeating it, no second copy of the rationale, no third copy in prose.
+
+````text
+## 🤖 AI review — 1 blocker, 2 findings · changes requested
+
+Adds a document export path. The query is not tenant-scoped, so it is not safe to merge yet.
+
+## Actionable comments
+
+<details>
+<summary><b>🔴 Critical</b> · 1</summary>
+
+1. [Missing tenant scope on export](https://github.com/acme/app/blob/e513391/src/export.ts#L11) — `src/export.ts:11`
+
+</details>
+
+<details>
+<summary><b>🟡 Warning</b> · 1</summary>
+
+1. [Unbounded query on export](https://github.com/acme/app/blob/e513391/src/export.ts#L12) — `src/export.ts:12`
+
+</details>
+
+<details>
+<summary><b>Prompt to fix all issues</b></summary>
+
+```text
+# Code review findings — verify each one, then fix or skip
+…
+## Findings (2)
+---
+id: security-2-export.ts:11
+…
+```
+
+</details>
+
+_deepseek-flash · security+correctness · 2 kept, 0 dropped as ungrounded · 42000 ctx + 8100 diff chars · $0.0042_
+````
+
+A finding GitHub refuses to anchor has no thread, so only then does its reason survive in the
+index — nothing is lost when anchoring fails.
+
+Below the tiers sits **one** `<details>` with the whole review as a single `text` fence, a batch
+brief for an agent written to be checked, not obeyed. One expand and one copy block per review,
+not one per finding: a review with eight findings should not be eight things to click.
 
 GitHub sanitises HTML in comments, so there is no way to ship a real `<button>` — but **every
 fenced code block gets a copy button in the top-right corner**, which is the same affordance with
@@ -187,8 +232,9 @@ and it has the file, the line, the reason and the intended fix for each finding.
 The `<!-- ai-review:v1 … -->` comment stays invisible and is the machine-readable door for a
 future `--fix` mode. `ai-review` itself never writes code.
 
-The footer reports which packs ran, how many findings were dropped as ungrounded, the context and
-diff character counts, the estimated cost, and the note that a human still merges.
+The single footer line reports the model and packs that ran, how many findings were dropped as
+ungrounded, the context and diff character counts, the estimated cost, and the note that a human
+still merges.
 
 [↑ Contents](#contents)
 
